@@ -1,0 +1,8 @@
+# Only what the build needs is let in; .git and .claude are named explicitly too.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+.git
+.claude

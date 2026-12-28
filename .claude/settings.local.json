@@ -1,0 +1,51 @@
+{
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "disableBypassPermissionsMode": "disable",
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+    "allow": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash(git status *)",
+      "Bash(git log *)",
+      "Bash(git blame *)",
+      "Bash(git show *)",
+      "Bash(git diff *)",
+      "Bash(podman ps *)",
+      "Bash(podman logs *)",
+      "Bash(./dev.sh build *)",
+      "Bash(./dev.sh test *)",
+      "Bash(./dev.sh logs *)",
+      "Bash(./dev.sh stop *)",
+      "Bash(./dev.sh tidy *)"
+    ],
+    "ask": [
+      "Edit(/dev.sh)",
+      "Bash(rm *)",
+      "Bash(mv *)",
+      "Bash(cp *)"
+    ],
+    "deny": [
+      "Edit(/.git/**)",
+      "Edit(/.claude/**)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git checkout *)",
+      "Bash(git switch *)",
+      "Bash(git restore *)",
+      "Bash(git reset *)",
+      "Bash(git clean *)",
+      "Bash(git stash *)",
+      "Bash(git push *)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "autoAllowBashIfSandboxed": false,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": ["podman *", "./dev.sh *"]
+  }
+}
