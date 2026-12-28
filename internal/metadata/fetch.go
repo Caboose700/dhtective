@@ -46,7 +46,7 @@ func (f *Fetcher) Fetch(ctx context.Context, peer netip.AddrPort, hash [20]byte)
 	d := net.Dialer{Timeout: dialTimeout}
 	conn, err := d.DialContext(ctx, "tcp4", peer.String())
 	if err != nil {
-		return nil, err
+		return nil, fail(NoConnection, err)
 	}
 	defer conn.Close()
 	// Closing the connection interrupts any read or write in progress, both
@@ -55,53 +55,63 @@ func (f *Fetcher) Fetch(ctx context.Context, peer netip.AddrPort, hash [20]byte)
 
 	raw, err := f.download(conn, hash)
 	if err != nil {
+		// Closing the connection at the deadline looks like a disconnection.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = &Error{TimedOut, err}
+		}
 		return nil, err
 	}
 	if !Matches(raw, hash) {
-		return nil, errors.New("metadata does not match the infohash")
+		return nil, fail(BadData, errors.New("metadata does not match the infohash"))
 	}
 
 	select {
 	case f.parsing <- struct{}{}:
 		defer func() { <-f.parsing }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, fail(TimedOut, ctx.Err())
 	}
-	return ParseInfo(raw)
+	info, err := ParseInfo(raw)
+	if err != nil {
+		return nil, fail(BadData, err)
+	}
+	return info, nil
 }
 
+// download returns errors of type *Error.
 func (f *Fetcher) download(conn io.ReadWriter, hash [20]byte) ([]byte, error) {
 	r := bufio.NewReader(io.LimitReader(conn, int64(f.maxSize)+otherTraffic))
 
 	var peerID [20]byte
 	rand.Read(peerID[:])
 	if _, err := conn.Write(buildHandshake(hash, peerID)); err != nil {
-		return nil, err
+		return nil, fail(ClosedInHandshake, err)
 	}
 	reply := make([]byte, handshakeSize)
 	if _, err := io.ReadFull(r, reply); err != nil {
-		return nil, err
+		return nil, fail(ClosedInHandshake, err)
 	}
 	if err := checkHandshake(reply, hash); err != nil {
 		return nil, err
 	}
 	if _, err := conn.Write(extendedHandshake()); err != nil {
-		return nil, err
+		return nil, fail(ClosedLater, err)
 	}
 
 	var pieces *assembler
 	var theirID byte
 	request := func() error {
 		if n, ok := pieces.next(); ok {
-			_, err := conn.Write(pieceRequest(theirID, n))
-			return err
+			if _, err := conn.Write(pieceRequest(theirID, n)); err != nil {
+				return fail(ClosedLater, err)
+			}
 		}
 		return nil
 	}
 	for pieces == nil || !pieces.done() {
 		id, body, err := readExtended(r)
 		if err != nil {
-			return nil, err
+			return nil, fail(ClosedLater, err)
 		}
 		switch {
 		case id == 0 && pieces == nil:
@@ -118,18 +128,18 @@ func (f *Fetcher) download(conn io.ReadWriter, hash [20]byte) ([]byte, error) {
 		case id == ourMetaID && pieces != nil:
 			kind, piece, data, err := parseMetaMessage(body)
 			if err != nil {
-				return nil, err
+				return nil, fail(BadData, err)
 			}
 			switch kind {
 			case metaData:
 				if err := pieces.add(piece, data); err != nil {
-					return nil, err
+					return nil, fail(BadData, err)
 				}
 				if err := request(); err != nil {
 					return nil, err
 				}
 			case metaReject:
-				return nil, errors.New("peer refused to send metadata")
+				return nil, fail(NoMetadata, errors.New("peer refused to send metadata"))
 			}
 		}
 	}

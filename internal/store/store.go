@@ -1,0 +1,254 @@
+// Package store keeps the index in SQLite.
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // the "sqlite" driver; pure Go
+
+	"dhtective/internal/metadata"
+)
+
+// maxPending bounds the sightings kept in memory between flushes.
+const maxPending = 100_000
+
+// migrations bring the schema from version i to i+1. Never edit an entry that
+// has been released; append a new one.
+var migrations = []string{`
+CREATE TABLE torrents (
+	id         INTEGER PRIMARY KEY,
+	hash       BLOB    NOT NULL UNIQUE CHECK (length(hash) = 20),
+	name       TEXT    NOT NULL,
+	size       INTEGER NOT NULL,
+	file_count INTEGER NOT NULL, -- may exceed the number of rows in files
+	first_seen INTEGER NOT NULL, -- times are Unix seconds
+	last_seen  INTEGER NOT NULL,
+	seeders    INTEGER,          -- estimate; NULL if unknown
+	seeders_at INTEGER           -- when it was estimated
+) STRICT;
+
+CREATE TABLE files (
+	torrent_id INTEGER NOT NULL REFERENCES torrents (id) ON DELETE CASCADE,
+	n          INTEGER NOT NULL,
+	path       TEXT    NOT NULL,
+	size       INTEGER NOT NULL,
+	PRIMARY KEY (torrent_id, n)
+) STRICT, WITHOUT ROWID;
+
+-- The search index refers to torrents instead of holding a copy of the names.
+CREATE VIRTUAL TABLE torrents_fts USING fts5 (
+	name, content = 'torrents', content_rowid = 'id',
+	tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER torrents_insert AFTER INSERT ON torrents BEGIN
+	INSERT INTO torrents_fts (rowid, name) VALUES (new.id, new.name);
+END;
+CREATE TRIGGER torrents_delete AFTER DELETE ON torrents BEGIN
+	INSERT INTO torrents_fts (torrents_fts, rowid, name) VALUES ('delete', old.id, old.name);
+END;
+CREATE TRIGGER torrents_rename AFTER UPDATE OF name ON torrents BEGIN
+	INSERT INTO torrents_fts (torrents_fts, rowid, name) VALUES ('delete', old.id, old.name);
+	INSERT INTO torrents_fts (rowid, name) VALUES (new.id, new.name);
+END;
+`}
+
+// Store is the database. It is safe for concurrent use.
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+
+	mu    sync.Mutex
+	seen  map[[20]byte]int64 // sightings not yet written, with their times
+	total int64
+}
+
+// Open opens the database, creating or upgrading it as needed.
+func Open(path string) (*Store, error) {
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: url.Values{
+		"_txlock": {"immediate"},
+		"_pragma": {
+			"busy_timeout(5000)",
+			"journal_mode(WAL)",
+			"synchronous(NORMAL)",
+			"foreign_keys(1)",
+			"temp_store(MEMORY)", // the container's file system is read-only
+		},
+	}.Encode()}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite allows only one writer anyway
+	s := &Store{db: db, now: time.Now, seen: map[[20]byte]int64{}}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("preparing %s: %w", path, err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM torrents`).Scan(&s.total); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) migrate() error {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version > len(migrations) {
+		return fmt.Errorf("database version %d is newer than this program", version)
+	}
+	for ; version < len(migrations); version++ {
+		err := s.inTx(func(tx *sql.Tx) error {
+			if _, err := tx.Exec(migrations[version]); err != nil {
+				return err
+			}
+			_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version+1))
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("upgrading to version %d: %w", version+1, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) inTx(work func(*sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // does nothing after a commit
+	if err := work(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Close writes pending sightings and closes the database.
+func (s *Store) Close() error {
+	return errors.Join(s.Flush(), s.db.Close())
+}
+
+// Len returns the number of torrents stored.
+func (s *Store) Len() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
+}
+
+// Lookup reports whether a torrent is stored, and when its seeders were last
+// estimated (the zero time if never).
+func (s *Store) Lookup(hash [20]byte) (known bool, seedersAt time.Time, err error) {
+	var at sql.NullInt64
+	err = s.db.QueryRow(`SELECT seeders_at FROM torrents WHERE hash = ?`, hash[:]).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, time.Time{}, nil
+	}
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	if at.Valid {
+		seedersAt = time.Unix(at.Int64, 0)
+	}
+	return true, seedersAt, nil
+}
+
+// Save stores a torrent. If it is already there, only last seen changes.
+func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
+	now := s.now().Unix()
+	added := false
+	err := s.inTx(func(tx *sql.Tx) error {
+		// RETURNING, because the search index's own inserts can disturb
+		// LastInsertId.
+		var id int64
+		err := tx.QueryRow(`
+			INSERT INTO torrents (hash, name, size, file_count, first_seen, last_seen)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT (hash) DO NOTHING RETURNING id`,
+			hash[:], info.Name, info.Size, info.FileCount, now, now).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			_, err = tx.Exec(`UPDATE torrents SET last_seen = max(last_seen, ?) WHERE hash = ?`, now, hash[:])
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		added = true
+		insert, err := tx.Prepare(`INSERT INTO files (torrent_id, n, path, size) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insert.Close()
+		for n, f := range info.Files {
+			if _, err := insert.Exec(id, n, f.Path, f.Size); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil && added {
+		s.mu.Lock()
+		s.total++
+		s.mu.Unlock()
+	}
+	return err
+}
+
+// SetSeeders stores a new seeder estimate.
+func (s *Store) SetSeeders(hash [20]byte, seeders int) error {
+	_, err := s.db.Exec(`UPDATE torrents SET seeders = ?, seeders_at = ? WHERE hash = ?`,
+		seeders, s.now().Unix(), hash[:])
+	return err
+}
+
+// Seen notes that an infohash was just seen. Flush writes it to the torrent's
+// last seen time, if that torrent is stored.
+func (s *Store) Seen(hash [20]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[hash]; ok || len(s.seen) < maxPending {
+		s.seen[hash] = s.now().Unix()
+	}
+}
+
+// Flush writes the sightings collected by Seen. On failure they are kept for
+// the next attempt.
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	seen := s.seen
+	s.seen = map[[20]byte]int64{}
+	s.mu.Unlock()
+	if len(seen) == 0 {
+		return nil
+	}
+	err := s.inTx(func(tx *sql.Tx) error {
+		update, err := tx.Prepare(`UPDATE torrents SET last_seen = max(last_seen, ?) WHERE hash = ?`)
+		if err != nil {
+			return err
+		}
+		defer update.Close()
+		for hash, at := range seen {
+			if _, err := update.Exec(at, hash[:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for hash, at := range seen {
+			if _, newer := s.seen[hash]; !newer && len(s.seen) < maxPending {
+				s.seen[hash] = at
+			}
+		}
+	}
+	return err
+}

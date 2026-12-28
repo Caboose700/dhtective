@@ -27,12 +27,12 @@ func TestDefaults(t *testing.T) {
 func TestOverrides(t *testing.T) {
 	cfg, err := load(map[string]string{
 		"REQUIRE_INTERFACE": "wg0", "DHT_PORT": "7000", "DHT_QPS": "5",
-		"METADATA_CONCURRENCY": "3", "LOG_INTERVAL": "1m", "LOG_LEVEL": "debug",
+		"METADATA_CONCURRENCY": "3", "BLOCKLIST_FILE": "/b", "LOG_INTERVAL": "1m", "LOG_LEVEL": "debug",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Config{"wg0", 7000, 5, 3, time.Minute, slog.LevelDebug}
+	want := Config{"wg0", 7000, 5, 3, "/b", time.Minute, slog.LevelDebug}
 	if cfg != want {
 		t.Fatalf("got %+v, want %+v", cfg, want)
 	}

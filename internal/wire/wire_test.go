@@ -2,10 +2,14 @@ package wire
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/dht/v2/krpc"
 )
 
 var (
@@ -30,6 +34,11 @@ func TestEncodeQuery(t *testing.T) {
 		if string(got) != want {
 			t.Errorf("%s:\n got %q\nwant %q", method, got, want)
 		}
+	}
+	got, err := EncodeQuery("xy", Scrape, self, target)
+	want := "d1:ad2:id20:" + id20 + "9:info_hash20:" + ih20 + "6:scrapei1ee1:q9:get_peers2:roi1e1:t2:xy1:y1:qe"
+	if err != nil || string(got) != want {
+		t.Errorf("scrape: got %q, %v", got, err)
 	}
 	if _, err := EncodeQuery("xy", "announce_peer", self, target); err == nil {
 		t.Error("an unsupported method was encoded")
@@ -84,6 +93,36 @@ func TestIntervalClamped(t *testing.T) {
 	}
 }
 
+func TestSeeders(t *testing.T) {
+	filter := func(addrs int) string {
+		var f krpc.ScrapeBloomFilter
+		for i := range addrs {
+			f.AddIp(net.IPv4(10, 0, byte(i>>8), byte(i)).To4())
+		}
+		return string(f[:])
+	}
+	for name, c := range map[string]struct {
+		filter   string
+		min, max int
+	}{
+		"none":      {filter(0), 0, 0},
+		"one":       {filter(1), 1, 1},
+		"many":      {filter(1000), 930, 1070},
+		"full":      {strings.Repeat("\xff", 256), -1, -1},
+		"too many":  {strings.Repeat("\xff", 255) + "\x0f", -1, -1},
+		"too short": {strings.Repeat("\x01", 255), -1, -1},
+		"too long":  {strings.Repeat("\x01", 257), -1, -1},
+	} {
+		r, err := DecodeReply(fmt.Appendf(nil, "d1:rd4:BFsd%d:%s2:id20:%se1:t1:x1:y1:re", len(c.filter), c.filter, id20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Seeders < c.min || r.Seeders > c.max {
+			t.Errorf("%s: Seeders = %d, want %d to %d", name, r.Seeders, c.min, c.max)
+		}
+	}
+}
+
 func TestDecodeErrorMessage(t *testing.T) {
 	for in, want := range map[string]RemoteError{
 		"d1:eli204e14:Method Unknowne1:t1:x1:y1:ee":                  {204, "Method Unknown"},
@@ -132,13 +171,15 @@ func FuzzDecodeReply(f *testing.F) {
 		"7:samples20:" + ih20 + "6:valuesl6:abcdefee1:t2:xy1:y1:re"))
 	f.Add([]byte("d1:eli204e14:Method Unknowne1:t1:x1:y1:ee"))
 	f.Add([]byte("d2:ip1:x1:t1:x1:y1:re")) // the short address behind CVE-2026-156779
+	f.Add([]byte("d1:rd4:BFsd256:" + strings.Repeat("\x01", 256) + "2:id20:" + id20 + "e1:t1:x1:y1:re"))
 	f.Add([]byte("d1:ade1:q4:ping1:t1:x1:y1:qe"))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		r, err := DecodeReply(b)
 		if err != nil {
 			return
 		}
-		if len(r.Nodes) > maxNodes || len(r.Peers) > maxPeers || r.Interval < 0 || r.Interval > maxInterval {
+		if len(r.Nodes) > maxNodes || len(r.Peers) > maxPeers || r.Interval < 0 || r.Interval > maxInterval ||
+			r.Seeders < -1 || r.Seeders > maxSeeders {
 			t.Fatalf("limits not applied: %+v", r)
 		}
 		for _, n := range r.Nodes {

@@ -148,8 +148,17 @@ cmd_run() {
         podman rm "$NAME" >/dev/null
     fi
 
+    local blocklist=()
+    if [[ -e $PROJECT/blocklist.txt ]]; then
+        blocklist=(
+            --volume "$PROJECT/blocklist.txt:/blocklist.txt:ro,z"
+            --env BLOCKLIST_FILE=/blocklist.txt
+        )
+    fi
+
     # Settings are passed only if they are set in the calling shell.
     podman run --detach --name "$NAME" \
+        "${blocklist[@]}" \
         --network "container:$GLUETUN" \
         --read-only \
         --cap-drop=all \

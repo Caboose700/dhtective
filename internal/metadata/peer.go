@@ -10,6 +10,37 @@ import (
 	"github.com/anacrolix/torrent/bencode"
 )
 
+// Reason says why metadata could not be fetched from a peer.
+type Reason int
+
+// The reasons.
+const (
+	NoConnection      Reason = iota
+	ClosedInHandshake        // includes peers that insist on encryption
+	ClosedLater
+	NoMetadata // the peer doesn't have it or won't send it
+	TimedOut   // after connecting
+	BadData
+	NumReasons int = iota
+)
+
+// Error is the error type returned by Fetcher.Fetch.
+type Error struct {
+	Reason Reason
+	Err    error
+}
+
+func (e *Error) Error() string { return e.Err.Error() }
+func (e *Error) Unwrap() error { return e.Err }
+
+// fail gives err a reason, unless it already has one.
+func fail(reason Reason, err error) error {
+	if e := (*Error)(nil); errors.As(err, &e) {
+		return err
+	}
+	return &Error{reason, err}
+}
+
 const (
 	pieceSize = 16 * 1024
 
@@ -41,11 +72,11 @@ func buildHandshake(hash, peerID [20]byte) []byte {
 func checkHandshake(b []byte, hash [20]byte) error {
 	switch {
 	case len(b) != handshakeSize || string(b[:len(protocolName)]) != protocolName:
-		return errors.New("not a BitTorrent handshake")
+		return fail(BadData, errors.New("not a BitTorrent handshake"))
 	case b[extensionByte]&extensionBit == 0:
-		return errors.New("peer has no extension protocol")
+		return fail(NoMetadata, errors.New("peer has no extension protocol"))
 	case [20]byte(b[len(protocolName)+8:][:20]) != hash:
-		return errors.New("peer answered for another torrent")
+		return fail(BadData, errors.New("peer answered for another torrent"))
 	}
 	return nil
 }
@@ -77,7 +108,7 @@ func readExtended(r io.Reader) (id byte, body []byte, err error) {
 			continue
 		}
 		if size > maxMessage {
-			return 0, nil, fmt.Errorf("message of %d bytes is too large", size)
+			return 0, nil, fail(BadData, fmt.Errorf("message of %d bytes is too large", size))
 		}
 		var kind [1]byte
 		if _, err := io.ReadFull(r, kind[:]); err != nil {
@@ -91,7 +122,7 @@ func readExtended(r io.Reader) (id byte, body []byte, err error) {
 			continue
 		}
 		if size < 1 || size > maxExtended {
-			return 0, nil, fmt.Errorf("extension message of %d bytes", size)
+			return 0, nil, fail(BadData, fmt.Errorf("extension message of %d bytes", size))
 		}
 		body := make([]byte, size)
 		if _, err := io.ReadFull(r, body); err != nil {
@@ -111,13 +142,16 @@ func parseExtendedHandshake(b []byte, maxSize int) (theirID byte, size int, err 
 		Size int64 `bencode:"metadata_size"`
 	}
 	if err := bencode.Unmarshal(b, &m); err != nil {
-		return 0, 0, err
+		return 0, 0, fail(BadData, err)
 	}
 	if m.M.Metadata < 1 || m.M.Metadata > 255 {
-		return 0, 0, errors.New("peer does not offer metadata")
+		return 0, 0, fail(NoMetadata, errors.New("peer does not offer metadata"))
 	}
-	if m.Size < 1 || m.Size > int64(maxSize) {
-		return 0, 0, fmt.Errorf("metadata size %d is out of range", m.Size)
+	if m.Size == 0 {
+		return 0, 0, fail(NoMetadata, errors.New("peer has no metadata yet"))
+	}
+	if m.Size < 0 || m.Size > int64(maxSize) {
+		return 0, 0, fail(BadData, fmt.Errorf("metadata size %d is out of range", m.Size))
 	}
 	return byte(m.M.Metadata), int(m.Size), nil
 }

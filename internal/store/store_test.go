@@ -1,0 +1,194 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"dhtective/internal/metadata"
+)
+
+func open(t *testing.T, path string) *Store {
+	t.Helper()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// clock replaces the store's clock with one the test controls.
+func clock(s *Store) *time.Time {
+	now := time.Unix(1_000_000, 0)
+	s.now = func() time.Time { return now }
+	return &now
+}
+
+func info(name string) *metadata.Info {
+	return &metadata.Info{Name: name, Size: 3, FileCount: 5,
+		Files: []metadata.File{{Path: "a/b.txt", Size: 1}, {Path: "c", Size: 2}}}
+}
+
+func query[T any](t *testing.T, s *Store, q string, args ...any) T {
+	t.Helper()
+	var v T
+	if err := s.db.QueryRow(q, args...).Scan(&v); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return v
+}
+
+func search(t *testing.T, s *Store, q string) int {
+	t.Helper()
+	return query[int](t, s, `SELECT count(*) FROM torrents_fts WHERE torrents_fts MATCH ?`, q)
+}
+
+func TestSaveAndSightings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s := open(t, path)
+	now := clock(s)
+	hash := [20]byte{1}
+
+	if mode := query[string](t, s, `PRAGMA journal_mode`); mode != "wal" {
+		t.Errorf("journal mode is %q", mode)
+	}
+	if known, _, err := s.Lookup(hash); known || err != nil {
+		t.Fatalf("empty store: known=%v err=%v", known, err)
+	}
+	if err := s.Save(hash, info("First")); err != nil {
+		t.Fatal(err)
+	}
+	if n := query[int](t, s, `SELECT count(*) FROM files WHERE path = 'a/b.txt' AND size = 1`); n != 1 {
+		t.Error("file was not stored")
+	}
+	if n := query[int](t, s, `SELECT file_count FROM torrents`); n != 5 {
+		t.Errorf("file_count = %d", n)
+	}
+
+	times := func(first, last int64) {
+		t.Helper()
+		if got := query[int64](t, s, `SELECT first_seen FROM torrents`); got != first {
+			t.Errorf("first_seen = %d, want %d", got, first)
+		}
+		if got := query[int64](t, s, `SELECT last_seen FROM torrents`); got != last {
+			t.Errorf("last_seen = %d, want %d", got, last)
+		}
+	}
+	times(1_000_000, 1_000_000)
+
+	*now = now.Add(time.Hour)
+	s.Seen(hash)
+	s.Seen([20]byte{99}) // unknown, so it must not create anything
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	times(1_000_000, 1_003_600)
+
+	*now = now.Add(time.Hour)
+	if err := s.Save(hash, info("Second")); err != nil {
+		t.Fatal(err)
+	}
+	times(1_000_000, 1_007_200)
+	if s.Len() != 1 || query[string](t, s, `SELECT name FROM torrents`) != "First" {
+		t.Error("saving twice changed more than last_seen")
+	}
+
+	// Closing must not lose sightings, and the data must survive a restart.
+	*now = now.Add(time.Hour)
+	s.Seen(hash)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, path)
+	times(1_000_000, 1_010_800)
+	if s.Len() != 1 {
+		t.Errorf("Len = %d after reopening", s.Len())
+	}
+}
+
+func TestSeeders(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "test.db"))
+	now := clock(s)
+	hash := [20]byte{1}
+	if err := s.Save(hash, info("x")); err != nil {
+		t.Fatal(err)
+	}
+	if known, at, err := s.Lookup(hash); !known || !at.IsZero() || err != nil {
+		t.Errorf("before: %v %v %v", known, at, err)
+	}
+	if err := s.SetSeeders(hash, 42); err != nil {
+		t.Fatal(err)
+	}
+	if known, at, err := s.Lookup(hash); !known || !at.Equal(*now) || err != nil {
+		t.Errorf("after: %v %v %v", known, at, err)
+	}
+	if n := query[int](t, s, `SELECT seeders FROM torrents`); n != 42 {
+		t.Errorf("seeders = %d", n)
+	}
+}
+
+func TestFullTextSearch(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "test.db"))
+	for i, name := range []string{"Debian.12_netinst-amd64", "Café del Mar", "Ubuntu 24.04"} {
+		if err := s.Save([20]byte{byte(i)}, info(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for q, want := range map[string]int{"debian": 1, "netinst": 1, "cafe": 1, "ubu*": 1, "fedora": 0} {
+		if got := search(t, s, q); got != want {
+			t.Errorf("search %q found %d, want %d", q, got, want)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE torrents SET name = 'Fedora' WHERE name LIKE 'Ubuntu%'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM torrents WHERE name LIKE 'Debian%'`); err != nil {
+		t.Fatal(err)
+	}
+	if search(t, s, "fedora") != 1 || search(t, s, "ubuntu") != 0 || search(t, s, "debian") != 0 {
+		t.Error("the search index does not follow changes")
+	}
+	if n := query[int](t, s, `SELECT count(*) FROM files`); n != 4 {
+		t.Errorf("%d files left after deleting a torrent, want 4", n)
+	}
+}
+
+func TestHostileText(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "test.db"))
+	name := `'); DROP TABLE torrents; -- " * NEAR(`
+	if err := s.Save([20]byte{1}, info(name)); err != nil {
+		t.Fatal(err)
+	}
+	if got := query[string](t, s, `SELECT name FROM torrents`); got != name {
+		t.Errorf("stored %q", got)
+	}
+}
+
+func TestFlushFailureKeepsSightings(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db.Close()
+	s.Seen([20]byte{1})
+	if err := s.Flush(); err == nil {
+		t.Fatal("flushing to a closed database succeeded")
+	}
+	if len(s.seen) != 1 {
+		t.Error("the sighting was lost")
+	}
+}
+
+func TestNewerDatabaseRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s := open(t, path)
+	if _, err := s.db.Exec(`PRAGMA user_version = 999`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err := Open(path); err == nil {
+		s.Close()
+		t.Error("a database from a newer version was opened")
+	}
+}

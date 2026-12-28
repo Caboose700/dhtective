@@ -32,6 +32,9 @@ func compact(a netip.AddrPort) string {
 	return string(binary.BigEndian.AppendUint16(ip[:], a.Port()))
 }
 
+// oneSeeder is a BEP 33 filter holding one address.
+var oneSeeder = "\x01\x01" + strings.Repeat("\x00", 254)
+
 func hashOf(i int) wire.Hash { return wire.Hash{'h', byte(i)} }
 
 func newNetwork(t *testing.T, size int) *network {
@@ -83,6 +86,9 @@ func (n *network) serve(conn *net.UDPConn, i int) {
 		case strings.Contains(q, wire.GetPeers):
 			body += nodesField
 			if strings.Contains(q, string(h[:])) {
+				if strings.Contains(q, "6:scrapei1e") {
+					body = strings.Replace(body, "d2:id", "d4:BFsd256:"+oneSeeder+"2:id", 1)
+				}
 				body += "6:valuesl6:" + compact(netip.MustParseAddrPort("127.0.0.1:7000")) + "e"
 			}
 		default:
@@ -97,7 +103,55 @@ type harness struct {
 	ifaceDown atomic.Bool
 	mu        sync.Mutex
 	found     map[wire.Hash]int
+	seeders   map[wire.Hash]int
+	seen      map[wire.Hash]int
+	stale     bool // whether stored seeder counts are old
+	broken    bool // whether every operation fails
 }
+
+// harness implements Index.
+
+func (h *harness) err() error {
+	if h.broken {
+		return errors.New("disk full")
+	}
+	return nil
+}
+
+func (h *harness) Lookup(hash wire.Hash) (bool, time.Time, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at := time.Now()
+	if h.stale {
+		at = time.Time{}
+	}
+	return h.found[hash] > 0, at, h.err()
+}
+
+func (h *harness) Save(hash wire.Hash, _ *metadata.Info) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.broken {
+		h.found[hash]++
+	}
+	return h.err()
+}
+
+func (h *harness) SetSeeders(hash wire.Hash, n int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seeders[hash] = n
+	return h.err()
+}
+
+func (h *harness) Seen(hash wire.Hash) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seen[hash]++
+}
+
+func (h *harness) Flush() error { return nil }
+func (h *harness) Len() int64   { return int64(h.foundCount()) }
 
 func (h *harness) foundCount() int {
 	h.mu.Lock()
@@ -117,15 +171,12 @@ func start(t *testing.T, n *network, fetch fetchFunc) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{found: map[wire.Hash]int{}}
+	h := &harness{found: map[wire.Hash]int{}, seeders: map[wire.Hash]int{}, seen: map[wire.Hash]int{}}
 	h.Crawler = New(Config{
-		Client: client,
-		Fetch:  fetch,
-		Found: func(hash wire.Hash, _ *metadata.Info) {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			h.found[hash]++
-		},
+		Client:  client,
+		Fetch:   fetch,
+		Index:   h,
+		Blocked: func(info *metadata.Info) bool { return info.Name == "blocked" },
 		InterfaceUp: func() error {
 			if h.ifaceDown.Load() {
 				return errors.New("down")
@@ -177,9 +228,80 @@ func TestCrawl(t *testing.T) {
 	eventually(t, "all nodes and infohashes are found", func() bool {
 		return h.nodes() == 8 && h.foundCount() == 4
 	})
+	eventually(t, "all torrents are scraped", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.seeders) == 4
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	for i := 0; i < 8; i += 2 {
-		if h.found[hashOf(i)] != 1 {
-			t.Errorf("hash %d found %d times", i, h.found[hashOf(i)])
+		hash := hashOf(i)
+		if h.found[hash] != 1 || h.seeders[hash] != 1 || h.seen[hash] == 0 {
+			t.Errorf("hash %d: saved %d times, %d seeders, %d sightings",
+				i, h.found[hash], h.seeders[hash], h.seen[hash])
+		}
+	}
+}
+
+func TestBlockedLeavesNoTrace(t *testing.T) {
+	n := newNetwork(t, 4)
+	h := start(t, n, func(_ context.Context, _ netip.AddrPort, hash wire.Hash) (*metadata.Info, error) {
+		if hash == hashOf(0) {
+			return &metadata.Info{Name: "blocked"}, nil
+		}
+		return &metadata.Info{Name: "fine"}, nil
+	})
+	eventually(t, "one is saved and one blocked", func() bool {
+		return h.foundCount() == 1 && h.stats.blocked.Load() == 1
+	})
+	h.mu.Lock()
+	seen := h.seen[hashOf(0)]
+	h.mu.Unlock()
+	h.sighted(hashOf(0), n.addrs[0])
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.found[hashOf(0)] != 0 || h.seen[hashOf(0)] != seen {
+		t.Error("a blocked infohash reached the index")
+	}
+}
+
+func TestRepeatSightings(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		h := &harness{found: map[wire.Hash]int{{1}: 1}, seen: map[wire.Hash]int{}, stale: stale}
+		h.Crawler = New(Config{Index: h, Log: slog.New(slog.DiscardHandler)})
+		h.sighted(wire.Hash{1}, netip.AddrPort{})
+		h.sighted(wire.Hash{1}, netip.AddrPort{})
+		if n := h.seen[wire.Hash{1}]; n != 2 {
+			t.Errorf("%d sightings recorded, want 2", n)
+		}
+		if len(h.hashes) != 0 {
+			t.Error("metadata of a stored torrent would be fetched again")
+		}
+		if got := len(h.scrapes) == 1; got != stale {
+			t.Errorf("stale = %v, but scrape queued = %v", stale, got)
+		}
+	}
+}
+
+func TestIndexErrorsAreRetried(t *testing.T) {
+	h := &harness{found: map[wire.Hash]int{}, seen: map[wire.Hash]int{}, broken: true}
+	h.Crawler = New(Config{Index: h, Log: slog.New(slog.DiscardHandler)})
+	h.sighted(wire.Hash{1}, netip.AddrPort{})
+	if len(h.hashes) != 0 || h.stats.indexErrors.Load() != 1 {
+		t.Error("the database error was ignored")
+	}
+	h.broken = false
+	h.sighted(wire.Hash{1}, netip.AddrPort{})
+	if len(h.hashes) != 1 {
+		t.Error("the infohash was given up after a database error")
+	}
+}
+
+func TestMedian(t *testing.T) {
+	for want, values := range map[int][]int{3: {3}, 2: {5000, 1, 2}, 4: {9, 4, 1, 6}} {
+		if got := median(values); got != want {
+			t.Errorf("median = %d, want %d", got, want)
 		}
 	}
 }

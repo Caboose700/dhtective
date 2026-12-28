@@ -1,10 +1,11 @@
-// Package wire encodes DHT queries and decodes DHT replies (BEP 5, 43, 51).
+// Package wire encodes DHT queries and decodes DHT replies (BEP 5, 33, 43, 51).
 // Everything it decodes is untrusted.
 package wire
 
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"time"
 
@@ -20,6 +21,10 @@ const (
 	maxPeers    = 512
 	maxInterval = 6 * time.Hour // the limit set by BEP 51
 	maxErrorLen = 128
+
+	// maxSeeders is where BEP 33 filters stop being reliable. A higher
+	// estimate, up to infinity for a full filter, is treated as bogus.
+	maxSeeders = 6000
 )
 
 // Hash is a 20-byte infohash or node ID.
@@ -30,11 +35,15 @@ const (
 	FindNode         = "find_node"
 	GetPeers         = "get_peers"
 	SampleInfohashes = "sample_infohashes"
+	// Scrape is get_peers with the BEP 33 scrape flag. Nodes answer it with
+	// seeder statistics, often instead of peers.
+	Scrape = "scrape"
 )
 
 type queryArgs struct {
 	ID       string `bencode:"id"`
 	InfoHash string `bencode:"info_hash,omitempty"`
+	Scrape   int    `bencode:"scrape,omitempty"`
 	Target   string `bencode:"target,omitempty"`
 }
 
@@ -53,6 +62,10 @@ func EncodeQuery(tid, method string, self, target Hash) ([]byte, error) {
 	switch method {
 	case GetPeers:
 		m.A.InfoHash = string(target[:])
+	case Scrape:
+		m.Q = GetPeers
+		m.A.InfoHash = string(target[:])
+		m.A.Scrape = 1
 	case FindNode, SampleInfohashes:
 		m.A.Target = string(target[:])
 	default:
@@ -80,6 +93,9 @@ type Reply struct {
 	Sampled  bool
 	Samples  []Hash
 	Interval time.Duration
+
+	// Seeders is the node's own estimate, or -1 if it gave no usable one.
+	Seeders int
 }
 
 // RemoteError is a DHT error message. The node is alive but refused us.
@@ -110,6 +126,7 @@ type replyBody struct {
 	Values   []string `bencode:"values"`
 	Samples  *string  `bencode:"samples"`
 	Interval int64    `bencode:"interval"`
+	Seeds    string   `bencode:"BFsd"`
 }
 
 // DecodeReply parses one packet.
@@ -165,6 +182,8 @@ func (r *Reply) fill(body *replyBody) error {
 		r.Peers = append(r.Peers, netip.AddrPortFrom(ip, uint16(v[4])<<8|uint16(v[5])))
 	}
 
+	r.Seeders = estimateSeeders(body.Seeds)
+
 	if body.Samples != nil {
 		s := *body.Samples
 		if len(s)%len(Hash{}) != 0 {
@@ -179,6 +198,24 @@ func (r *Reply) fill(body *replyBody) error {
 		r.Interval = time.Duration(secs) * time.Second
 	}
 	return nil
+}
+
+// estimateSeeders reads a BEP 33 Bloom filter. It returns -1 for anything that
+// is not exactly the right size or has too many bits set to be believable.
+func estimateSeeders(b string) int {
+	var filter krpc.ScrapeBloomFilter
+	if len(b) != len(filter) {
+		return -1
+	}
+	copy(filter[:], b)
+	if filter == (krpc.ScrapeBloomFilter{}) {
+		return 0 // the formula would give 0.5
+	}
+	n := filter.EstimateCount()
+	if math.IsNaN(n) || n > maxSeeders {
+		return -1
+	}
+	return max(1, int(math.Round(n)))
 }
 
 // decodeError never fails: any error message proves that the node is alive.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -103,21 +104,22 @@ func TestFetchHostilePeers(t *testing.T) {
 		size  int
 		serve func(net.Conn)
 		want  string
+		why   Reason
 	}{
-		"negative piece":   {len(bigInfo), send(dataMessage(-1, first)), "not requested"},
-		"huge piece":       {len(bigInfo), send(dataMessage(1<<62, first)), "not requested"},
-		"unrequested":      {len(bigInfo), send(dataMessage(pipeline+1, first)), "not requested"},
-		"duplicate":        {len(bigInfo), send(dataMessage(0, first), dataMessage(0, first)), "twice"},
-		"short piece":      {len(bigInfo), send(dataMessage(0, first[:10])), "10 bytes"},
-		"long piece":       {len(bigInfo), send(dataMessage(0, append(first[:pieceSize:pieceSize], 'x'))), "16385 bytes"},
-		"zero size":        {0, send(), "out of range"},
-		"negative size":    {-1, send(), "out of range"},
-		"oversized":        {DefaultMaxSize + 1, send(), "out of range"},
-		"reject":           {len(bigInfo), send(frameExtended(ourMetaID, []byte("d8:msg_typei2e5:piecei0ee"))), "refused"},
-		"garbage":          {len(bigInfo), send(frameExtended(ourMetaID, []byte("zzz"))), ""},
-		"oversized frame":  {len(bigInfo), send([]byte{0xff, 0xff, 0xff, 0xff, 20}), "too large"},
-		"altered metadata": {len(bigInfo), servePieces(bytes.ReplaceAll(bigInfo, []byte("a.iso"), []byte("b.iso"))), "does not match"},
-		"hangs up":         {len(bigInfo), func(net.Conn) {}, ""},
+		"negative piece":   {len(bigInfo), send(dataMessage(-1, first)), "not requested", BadData},
+		"huge piece":       {len(bigInfo), send(dataMessage(1<<62, first)), "not requested", BadData},
+		"unrequested":      {len(bigInfo), send(dataMessage(pipeline+1, first)), "not requested", BadData},
+		"duplicate":        {len(bigInfo), send(dataMessage(0, first), dataMessage(0, first)), "twice", BadData},
+		"short piece":      {len(bigInfo), send(dataMessage(0, first[:10])), "10 bytes", BadData},
+		"long piece":       {len(bigInfo), send(dataMessage(0, append(first[:pieceSize:pieceSize], 'x'))), "16385 bytes", BadData},
+		"zero size":        {0, send(), "no metadata yet", NoMetadata},
+		"negative size":    {-1, send(), "out of range", BadData},
+		"oversized":        {DefaultMaxSize + 1, send(), "out of range", BadData},
+		"reject":           {len(bigInfo), send(frameExtended(ourMetaID, []byte("d8:msg_typei2e5:piecei0ee"))), "refused", NoMetadata},
+		"garbage":          {len(bigInfo), send(frameExtended(ourMetaID, []byte("zzz"))), "", BadData},
+		"oversized frame":  {len(bigInfo), send([]byte{0xff, 0xff, 0xff, 0xff, 20}), "too large", BadData},
+		"altered metadata": {len(bigInfo), servePieces(bytes.ReplaceAll(bigInfo, []byte("a.iso"), []byte("b.iso"))), "does not match", BadData},
+		"hangs up":         {len(bigInfo), func(c net.Conn) { readExtended(c) }, "", ClosedLater},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -125,7 +127,39 @@ func TestFetchHostilePeers(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("got error %v, want one containing %q", err, c.want)
 			}
+			if got := reason(err); got != c.why {
+				t.Errorf("%v: got reason %d, want %d", err, got, c.why)
+			}
 		})
+	}
+}
+
+func reason(err error) Reason {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Reason
+	}
+	return -1
+}
+
+func TestFetchReasons(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().(*net.TCPAddr).AddrPort()
+	go func() { // hangs up early, like a peer that insists on encryption
+		if conn, err := l.Accept(); err == nil {
+			io.ReadFull(conn, make([]byte, 1))
+			conn.Close()
+		}
+	}()
+	if _, err := testFetcher().Fetch(context.Background(), addr, [20]byte{}); reason(err) != ClosedInHandshake {
+		t.Errorf("hanging up: %v (%d)", err, reason(err))
+	}
+	l.Close()
+	if _, err := testFetcher().Fetch(context.Background(), addr, [20]byte{}); reason(err) != NoConnection {
+		t.Errorf("refusing: %v (%d)", err, reason(err))
 	}
 }
 
@@ -135,8 +169,8 @@ func TestFetchGivesUp(t *testing.T) {
 	f := testFetcher()
 	f.timeout = 200 * time.Millisecond
 	start := time.Now()
-	if _, err := f.Fetch(context.Background(), fakePeer(t, hash, len(bigInfo), stall), hash); err == nil {
-		t.Error("a stalled peer produced metadata")
+	if _, err := f.Fetch(context.Background(), fakePeer(t, hash, len(bigInfo), stall), hash); reason(err) != TimedOut {
+		t.Errorf("a stalled peer: got %v, want a timeout", err)
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Errorf("giving up took %v", took)

@@ -1,0 +1,12 @@
+# dhtective name blocklist
+#
+# Copy this file to blocklist.txt and restart dhtective to use it. Torrents
+# whose name, or any file name, matches an entry are never stored or logged.
+#
+# - One entry per line. Lines starting with # are ignored.
+# - A plain entry matches whole words, ignoring case, accents and punctuation:
+#   "foo bar" matches "Foo.Bar.2024" but not "foobar". Chinese, Japanese, Korean, Thai and
+#   similar entries match anywhere, as those scripts don't separate words.
+# - An entry between slashes is a regular expression, ignoring case:
+#   /foo\w*/ matches "foobar". Syntax: https://pkg.go.dev/regexp/syntax
+

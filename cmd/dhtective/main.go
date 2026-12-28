@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,13 +11,17 @@ import (
 	"syscall"
 	"time"
 
+	"dhtective/internal/blocklist"
 	"dhtective/internal/config"
 	"dhtective/internal/crawler"
 	"dhtective/internal/dht"
 	"dhtective/internal/metadata"
 	"dhtective/internal/netguard"
-	"dhtective/internal/wire"
+	"dhtective/internal/store"
 )
+
+// databasePath is on the container's only writable volume.
+const databasePath = "/data/dhtective.db"
 
 func main() {
 	if err := run(); err != nil {
@@ -26,7 +30,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (err error) {
 	cfg, err := config.Load(os.LookupEnv)
 	if err != nil {
 		return err
@@ -37,6 +41,20 @@ func run() error {
 	if err := interfaceUp(); err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
 	}
+
+	blocked := &blocklist.List{}
+	if cfg.BlocklistFile != "" {
+		// Starting without the user's blocklist would store unwanted names.
+		if blocked, err = blocklist.Load(cfg.BlocklistFile); err != nil {
+			return fmt.Errorf("refusing to start: blocklist: %w", err)
+		}
+	}
+
+	index, err := store.Open(databasePath)
+	if err != nil {
+		return fmt.Errorf("opening the database: %w", err)
+	}
+	defer func() { err = errors.Join(err, index.Close()) }()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -54,15 +72,14 @@ func run() error {
 	defer client.Close()
 
 	log.Info("dhtective started", "interface", cfg.RequireInterface, "udp", client.LocalAddr(),
-		"queries_per_second", cfg.DHTQueriesPerSecond, "metadata_concurrency", cfg.MetadataConcurrency)
+		"queries_per_second", cfg.DHTQueriesPerSecond, "metadata_concurrency", cfg.MetadataConcurrency,
+		"torrents", index.Len(), "blocklist_entries", blocked.Len())
 
 	crawler.New(crawler.Config{
-		Client: client,
-		Fetch:  metadata.NewFetcher().Fetch,
-		Found: func(hash wire.Hash, info *metadata.Info) {
-			log.Debug("found", "hash", hex.EncodeToString(hash[:]), "name", info.Name,
-				"size", info.Size, "files", info.FileCount)
-		},
+		Client:              client,
+		Fetch:               metadata.NewFetcher().Fetch,
+		Index:               index,
+		Blocked:             blocked.Blocks,
 		InterfaceUp:         interfaceUp,
 		Allow:               netguard.PublicPeer,
 		Bootstrap:           crawler.DefaultBootstrap,

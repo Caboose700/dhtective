@@ -15,6 +15,7 @@ type Config struct {
 	DHTPort             int // 0 lets the OS choose
 	DHTQueriesPerSecond int
 	MetadataConcurrency int
+	BlocklistFile       string // empty for none
 	LogInterval         time.Duration
 	LogLevel            slog.Level
 }
@@ -30,6 +31,8 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		}
 		cfg.RequireInterface = v
 	}
+
+	cfg.BlocklistFile, _ = lookup("BLOCKLIST_FILE")
 
 	integer := func(name string, def, lowest, highest int) int {
 		v, ok := lookup(name)
