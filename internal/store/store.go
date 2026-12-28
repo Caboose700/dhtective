@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,6 +56,25 @@ CREATE TRIGGER torrents_rename AFTER UPDATE OF name ON torrents BEGIN
 	INSERT INTO torrents_fts (torrents_fts, rowid, name) VALUES ('delete', old.id, old.name);
 	INSERT INTO torrents_fts (rowid, name) VALUES (new.id, new.name);
 END;
+`, `
+-- Make file names searchable. The index no longer refers to a table, because
+-- its text comes from two. Save fills it; names and files never change later.
+DROP TRIGGER torrents_insert;
+DROP TRIGGER torrents_delete;
+DROP TRIGGER torrents_rename;
+DROP TABLE torrents_fts;
+CREATE VIRTUAL TABLE torrents_fts USING fts5 (
+	name, files, content = '', contentless_delete = 1,
+	tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER torrents_delete AFTER DELETE ON torrents BEGIN
+	DELETE FROM torrents_fts WHERE rowid = old.id;
+END;
+INSERT INTO torrents_fts (rowid, name, files)
+	SELECT id, name, coalesce((
+		SELECT group_concat(path, char(10)) FROM files
+		WHERE torrent_id = torrents.id AND path <> torrents.name
+	), '') FROM torrents;
 `}
 
 // Store is the database. It is safe for concurrent use.
@@ -186,12 +206,18 @@ func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
 			return err
 		}
 		defer insert.Close()
+		var paths []string
 		for n, f := range info.Files {
 			if _, err := insert.Exec(id, n, f.Path, f.Size); err != nil {
 				return err
 			}
+			if f.Path != info.Name { // as in most single-file torrents
+				paths = append(paths, f.Path)
+			}
 		}
-		return nil
+		_, err = tx.Exec(`INSERT INTO torrents_fts (rowid, name, files) VALUES (?, ?, ?)`,
+			id, info.Name, strings.Join(paths, "\n"))
+		return err
 	})
 	if err == nil && added {
 		s.mu.Lock()

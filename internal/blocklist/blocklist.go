@@ -111,6 +111,8 @@ var unspaced = []*unicode.RangeTable{
 // them. Accents, look-alike forms such as full-width letters, and invisible
 // characters are removed, so they can't be used to avoid a match.
 func fold(s string) string {
+	// The norm package can skip a character that follows an invalid byte.
+	s = strings.ToValidUTF8(s, " ")
 	s = strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Cf, r) {
 			return -1

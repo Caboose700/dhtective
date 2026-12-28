@@ -86,6 +86,7 @@ type Config struct {
 	Allow               func(netip.AddrPort) bool // which addresses may be contacted
 	Bootstrap           []string
 	MetadataConcurrency int
+	MaxFiles            int           // stored per torrent
 	CheckInterval       time.Duration // how often connectivity is checked
 	RetryInterval       time.Duration // how long to wait between bootstrap attempts
 	LogInterval         time.Duration
@@ -539,6 +540,8 @@ func (c *Crawler) fetch(_, period context.Context) {
 		c.stats.blocked.Add(1)
 		return
 	}
+	// Only now, so that the blocklist has seen every file name.
+	info.KeepLargest(c.cfg.MaxFiles)
 	if c.indexError(c.cfg.Index.Save(s.hash, info)) {
 		c.attempted.Remove(s.hash)
 		return

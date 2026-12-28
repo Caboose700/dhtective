@@ -84,6 +84,7 @@ func run() (err error) {
 		Allow:               netguard.PublicPeer,
 		Bootstrap:           crawler.DefaultBootstrap,
 		MetadataConcurrency: cfg.MetadataConcurrency,
+		MaxFiles:            cfg.MaxFilesPerTorrent,
 		CheckInterval:       2 * time.Second,
 		RetryInterval:       15 * time.Second,
 		LogInterval:         cfg.LogInterval,

@@ -15,6 +15,7 @@ type Config struct {
 	DHTPort             int // 0 lets the OS choose
 	DHTQueriesPerSecond int
 	MetadataConcurrency int
+	MaxFilesPerTorrent  int    // files stored; the largest are kept
 	BlocklistFile       string // empty for none
 	LogInterval         time.Duration
 	LogLevel            slog.Level
@@ -49,6 +50,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	cfg.DHTPort = integer("DHT_PORT", 0, 0, 65535)
 	cfg.DHTQueriesPerSecond = integer("DHT_QPS", 100, 1, 2000)
 	cfg.MetadataConcurrency = integer("METADATA_CONCURRENCY", 64, 1, 512)
+	cfg.MaxFilesPerTorrent = integer("MAX_FILES_PER_TORRENT", 100, 1, 100_000)
 
 	if v, ok := lookup("LOG_INTERVAL"); ok && v != "" {
 		d, err := time.ParseDuration(v)

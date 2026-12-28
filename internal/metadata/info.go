@@ -3,6 +3,7 @@
 package metadata
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"crypto/sha256"
 	"errors"
@@ -17,7 +18,6 @@ import (
 )
 
 const (
-	maxFiles     = 10_000 // files kept per torrent; the rest are only counted
 	maxNameLen   = 512
 	maxPathLen   = 1024
 	maxPathDepth = 64
@@ -27,8 +27,8 @@ const (
 type Info struct {
 	Name      string
 	Size      int64
-	Files     []File // at most maxFiles
-	FileCount int    // the real number of files
+	Files     []File
+	FileCount int // stays the same when KeepLargest shortens Files
 }
 
 // File is one file in a torrent. Path is for display only.
@@ -111,10 +111,27 @@ func (i *Info) add(path []string, size int64) error {
 	}
 	i.Size += size
 	i.FileCount++
-	if len(i.Files) < maxFiles {
-		i.Files = append(i.Files, File{Path: joinPath(path), Size: size})
-	}
+	i.Files = append(i.Files, File{Path: joinPath(path), Size: size})
 	return nil
+}
+
+// KeepLargest reduces Files to the n largest, in their original order.
+func (i *Info) KeepLargest(n int) {
+	if len(i.Files) <= n {
+		return
+	}
+	order := make([]int, len(i.Files))
+	for k := range order {
+		order[k] = k
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(i.Files[b].Size, i.Files[a].Size) })
+	order = order[:n]
+	slices.Sort(order)
+	kept := make([]File, n)
+	for k, index := range order {
+		kept[k] = i.Files[index]
+	}
+	i.Files = kept
 }
 
 // addTree walks a v2 file tree. The bencode decoder has already limited its

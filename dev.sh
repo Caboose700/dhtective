@@ -169,6 +169,7 @@ cmd_run() {
         --env DHT_PORT \
         --env DHT_QPS \
         --env METADATA_CONCURRENCY \
+        --env MAX_FILES_PER_TORRENT \
         --env LOG_INTERVAL \
         --env LOG_LEVEL \
         --volume "$DATA_VOLUME:/data" \

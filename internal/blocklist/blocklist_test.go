@@ -94,6 +94,7 @@ func TestLoad(t *testing.T) {
 func FuzzBlocks(f *testing.F) {
 	f.Add("spam\n/a+b/", "Some.Spam")
 	f.Add("\u5e7f\u544a", "\u56fd\u8bed1080P \uad11\uace0")
+	f.Add("0", "0000000000000000000000000\xf4\u04d6") // once dodged folding
 	f.Fuzz(func(t *testing.T, list, name string) {
 		l, err := Parse(strings.NewReader(list))
 		if err != nil {

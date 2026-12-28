@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,7 +129,10 @@ func (h *harness) Lookup(hash wire.Hash) (bool, time.Time, error) {
 	return h.found[hash] > 0, at, h.err()
 }
 
-func (h *harness) Save(hash wire.Hash, _ *metadata.Info) error {
+func (h *harness) Save(hash wire.Hash, info *metadata.Info) error {
+	if len(info.Files) > h.cfg.MaxFiles {
+		return errors.New("too many files")
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.broken {
@@ -173,10 +177,12 @@ func start(t *testing.T, n *network, fetch fetchFunc) *harness {
 	}
 	h := &harness{found: map[wire.Hash]int{}, seeders: map[wire.Hash]int{}, seen: map[wire.Hash]int{}}
 	h.Crawler = New(Config{
-		Client:  client,
-		Fetch:   fetch,
-		Index:   h,
-		Blocked: func(info *metadata.Info) bool { return info.Name == "blocked" },
+		Client: client,
+		Fetch:  fetch,
+		Index:  h,
+		Blocked: func(info *metadata.Info) bool {
+			return slices.ContainsFunc(info.Files, func(f metadata.File) bool { return f.Path == "blocked" })
+		},
 		InterfaceUp: func() error {
 			if h.ifaceDown.Load() {
 				return errors.New("down")
@@ -186,6 +192,7 @@ func start(t *testing.T, n *network, fetch fetchFunc) *harness {
 		Allow:               loopback,
 		Bootstrap:           []string{n.addrs[0].String()},
 		MetadataConcurrency: 4,
+		MaxFiles:            1,
 		CheckInterval:       20 * time.Millisecond,
 		RetryInterval:       50 * time.Millisecond,
 		LogInterval:         10 * time.Millisecond,
@@ -248,9 +255,10 @@ func TestBlockedLeavesNoTrace(t *testing.T) {
 	n := newNetwork(t, 4)
 	h := start(t, n, func(_ context.Context, _ netip.AddrPort, hash wire.Hash) (*metadata.Info, error) {
 		if hash == hashOf(0) {
-			return &metadata.Info{Name: "blocked"}, nil
+			// The blocked name is on a file too small to be kept.
+			return &metadata.Info{Files: []metadata.File{{Path: "big", Size: 2}, {Path: "blocked", Size: 1}}}, nil
 		}
-		return &metadata.Info{Name: "fine"}, nil
+		return &metadata.Info{Files: []metadata.File{{Path: "big", Size: 2}, {Path: "fine", Size: 1}}}, nil
 	})
 	eventually(t, "one is saved and one blocked", func() bool {
 		return h.foundCount() == 1 && h.stats.blocked.Load() == 1

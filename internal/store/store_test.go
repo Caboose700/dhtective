@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -135,22 +136,51 @@ func TestFullTextSearch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for q, want := range map[string]int{"debian": 1, "netinst": 1, "cafe": 1, "ubu*": 1, "fedora": 0} {
+	for q, want := range map[string]int{
+		"debian": 1, "netinst": 1, "cafe": 1, "ubu*": 1, "fedora": 0,
+		"files : txt": 3, "name : txt": 0, "ubuntu AND txt": 1,
+	} {
 		if got := search(t, s, q); got != want {
 			t.Errorf("search %q found %d, want %d", q, got, want)
 		}
 	}
-	if _, err := s.db.Exec(`UPDATE torrents SET name = 'Fedora' WHERE name LIKE 'Ubuntu%'`); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := s.db.Exec(`DELETE FROM torrents WHERE name LIKE 'Debian%'`); err != nil {
 		t.Fatal(err)
 	}
-	if search(t, s, "fedora") != 1 || search(t, s, "ubuntu") != 0 || search(t, s, "debian") != 0 {
-		t.Error("the search index does not follow changes")
+	if search(t, s, "debian") != 0 || search(t, s, "txt") != 2 {
+		t.Error("the search index does not follow deletions")
 	}
 	if n := query[int](t, s, `SELECT count(*) FROM files`); n != 4 {
 		t.Errorf("%d files left after deleting a torrent, want 4", n)
+	}
+}
+
+// TestUpgrade starts with a version 1 database, as milestone 2 created it.
+func TestUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{migrations[0], `
+		INSERT INTO torrents VALUES (7, zeroblob(20), 'Ubuntu', 3, 2, 100, 200, 5, 200);
+		INSERT INTO files VALUES (7, 0, 'docs/readme.txt', 1), (7, 1, 'Ubuntu', 2);
+		INSERT INTO torrents VALUES (8, randomblob(20), 'No files', 0, 0, 100, 200, NULL, NULL);
+		PRAGMA user_version = 1`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	s := open(t, path)
+	if s.Len() != 2 || query[int](t, s, `SELECT count(*) FROM files`) != 2 {
+		t.Error("the upgrade lost data")
+	}
+	for q, want := range map[string]int{"ubuntu": 1, "readme": 1, "files : ubuntu": 0, "files": 1} {
+		if got := search(t, s, q); got != want {
+			t.Errorf("search %q found %d, want %d", q, got, want)
+		}
 	}
 }
 

@@ -49,14 +49,21 @@ func TestParseV2(t *testing.T) {
 	}
 }
 
-func TestFileCap(t *testing.T) {
-	n := maxFiles + 7
-	info, err := ParseInfo([]byte("d5:filesl" + strings.Repeat("d6:lengthi1e4:pathl1:xee", n) + "e4:name1:ne"))
-	if err != nil {
-		t.Fatal(err)
+func TestKeepLargest(t *testing.T) {
+	files := []File{{"a", 1}, {"b", 9}, {"c", 5}, {"d", 5}, {"e", 7}}
+	for n, want := range map[int]string{0: "", 1: "b", 3: "bce", 5: "abcde", 9: "abcde"} {
+		info := &Info{Files: files, FileCount: 5, Size: 27}
+		info.KeepLargest(n)
+		got := ""
+		for _, f := range info.Files {
+			got += f.Path
+		}
+		if got != want || info.FileCount != 5 || info.Size != 27 {
+			t.Errorf("KeepLargest(%d) kept %q, want %q; %+v", n, got, want, info)
+		}
 	}
-	if len(info.Files) != maxFiles || info.FileCount != n || info.Size != int64(n) {
-		t.Errorf("got %d files stored, %d counted, size %d", len(info.Files), info.FileCount, info.Size)
+	if len(files) != 5 || files[0].Path != "a" {
+		t.Error("the original list was changed")
 	}
 }
 
@@ -114,7 +121,7 @@ func FuzzParseInfo(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if info.Size < 0 || info.FileCount < 1 || len(info.Files) > min(maxFiles, info.FileCount) {
+		if info.Size < 0 || info.FileCount < 1 || len(info.Files) != info.FileCount {
 			t.Fatalf("impossible result: %+v", info)
 		}
 		check := func(s string, limit int) {
