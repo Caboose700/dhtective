@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"dhtective/internal/metadata"
 	"dhtective/internal/netguard"
 	"dhtective/internal/store"
+	"dhtective/internal/web"
 )
 
 // databasePath is on the container's only writable volume.
@@ -71,7 +74,17 @@ func run() (err error) {
 	}
 	defer client.Close()
 
-	log.Info("dhtective started", "interface", cfg.RequireInterface, "udp", client.LocalAddr(),
+	listener, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(cfg.WebPort)))
+	if err != nil {
+		return fmt.Errorf("opening the web port: %w", err)
+	}
+	webDone := make(chan error, 1)
+	go func() {
+		defer stop() // neither part runs without the other
+		webDone <- web.Serve(ctx, listener, web.Handler(index, cfg.AllowedHosts, log), log)
+	}()
+
+	log.Info("dhtective started", "interface", cfg.RequireInterface, "udp", client.LocalAddr(), "web", listener.Addr(),
 		"queries_per_second", cfg.DHTQueriesPerSecond, "metadata_concurrency", cfg.MetadataConcurrency,
 		"torrents", index.Len(), "blocklist_entries", blocked.Len())
 
@@ -91,6 +104,9 @@ func run() (err error) {
 		Log:                 log,
 	}).Run(ctx)
 
+	if err := <-webDone; err != nil {
+		return fmt.Errorf("web interface: %w", err)
+	}
 	log.Info("dhtective stopped")
 	return nil
 }

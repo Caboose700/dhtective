@@ -13,6 +13,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"dhtective/internal/metadata"
+	"dhtective/internal/text"
 )
 
 // List is a set of blocked words, phrases and patterns. The zero value blocks
@@ -99,17 +100,10 @@ func (l *List) matches(name string) bool {
 	return false
 }
 
-// unspaced lists scripts that are written without spaces between words, or, for
-// Hangul, with endings attached to them. Each of their characters counts as a
-// word, so that entries match anywhere in a run of text.
-var unspaced = []*unicode.RangeTable{
-	unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul,
-	unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar,
-}
-
 // fold reduces text to lower-case words with single spaces between and around
 // them. Accents, look-alike forms such as full-width letters, and invisible
-// characters are removed, so they can't be used to avoid a match.
+// characters are removed, so they can't be used to avoid a match. In scripts
+// written without spaces, every character counts as a word.
 func fold(s string) string {
 	// The norm package can skip a character that follows an invalid byte.
 	s = strings.ToValidUTF8(s, " ")
@@ -131,7 +125,7 @@ func fold(s string) string {
 	}
 	for _, r := range norm.NFC.String(s) { // puts Hangul syllables back together
 		switch {
-		case unicode.In(r, unspaced...):
+		case text.Unspaced(r):
 			separate()
 			b.WriteRune(r)
 			b.WriteByte(' ')

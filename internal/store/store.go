@@ -10,9 +10,8 @@ import (
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite" // the "sqlite" driver; pure Go
-
 	"dhtective/internal/metadata"
+	"dhtective/internal/text"
 )
 
 // maxPending bounds the sightings kept in memory between flushes.
@@ -75,12 +74,26 @@ INSERT INTO torrents_fts (rowid, name, files)
 		SELECT group_concat(path, char(10)) FROM files
 		WHERE torrent_id = torrents.id AND path <> torrents.name
 	), '') FROM torrents;
+`, `
+-- Index each character of Chinese and similar scripts as a word, so that they
+-- can be searched.
+DROP TABLE torrents_fts;
+CREATE VIRTUAL TABLE torrents_fts USING fts5 (
+	name, files, content = '', contentless_delete = 1,
+	tokenize = 'unicode61 remove_diacritics 2'
+);
+INSERT INTO torrents_fts (rowid, name, files)
+	SELECT id, separate_words(name), separate_words(coalesce((
+		SELECT group_concat(path, char(10)) FROM files
+		WHERE torrent_id = torrents.id AND path <> torrents.name
+	), '')) FROM torrents;
 `}
 
 // Store is the database. It is safe for concurrent use.
 type Store struct {
-	db  *sql.DB
-	now func() time.Time
+	db   *sql.DB // one connection, for the crawler
+	read *sql.DB // read-only connections, for the web interface
+	now  func() time.Time
 
 	mu    sync.Mutex
 	seen  map[[20]byte]int64 // sightings not yet written, with their times
@@ -89,7 +102,7 @@ type Store struct {
 
 // Open opens the database, creating or upgrading it as needed.
 func Open(path string) (*Store, error) {
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: url.Values{
+	db, err := connect(path, url.Values{
 		"_txlock": {"immediate"},
 		"_pragma": {
 			"busy_timeout(5000)",
@@ -98,8 +111,7 @@ func Open(path string) (*Store, error) {
 			"foreign_keys(1)",
 			"temp_store(MEMORY)", // the container's file system is read-only
 		},
-	}.Encode()}
-	db, err := sql.Open("sqlite", dsn.String())
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +125,21 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	s.read, err = connect(path, url.Values{
+		"mode":    {"ro"},
+		"_pragma": {"busy_timeout(5000)", "query_only(1)", "temp_store(MEMORY)"},
+	})
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.read.SetMaxOpenConns(4)
 	return s, nil
+}
+
+func connect(path string, options url.Values) (*sql.DB, error) {
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: options.Encode()}
+	return sql.Open("sqlite", dsn.String())
 }
 
 func (s *Store) migrate() error {
@@ -153,7 +179,7 @@ func (s *Store) inTx(work func(*sql.Tx) error) error {
 
 // Close writes pending sightings and closes the database.
 func (s *Store) Close() error {
-	return errors.Join(s.Flush(), s.db.Close())
+	return errors.Join(s.read.Close(), s.Flush(), s.db.Close())
 }
 
 // Len returns the number of torrents stored.
@@ -216,7 +242,7 @@ func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
 			}
 		}
 		_, err = tx.Exec(`INSERT INTO torrents_fts (rowid, name, files) VALUES (?, ?, ?)`,
-			id, info.Name, strings.Join(paths, "\n"))
+			id, text.Separate(info.Name), text.Separate(strings.Join(paths, "\n")))
 		return err
 	})
 	if err == nil && added {

@@ -163,8 +163,8 @@ func TestUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{migrations[0], `
-		INSERT INTO torrents VALUES (7, zeroblob(20), 'Ubuntu', 3, 2, 100, 200, 5, 200);
-		INSERT INTO files VALUES (7, 0, 'docs/readme.txt', 1), (7, 1, 'Ubuntu', 2);
+		INSERT INTO torrents VALUES (7, zeroblob(20), 'Ubuntu电影', 3, 2, 100, 200, 5, 200);
+		INSERT INTO files VALUES (7, 0, 'docs/readme.txt', 1), (7, 1, 'Ubuntu电影', 2);
 		INSERT INTO torrents VALUES (8, randomblob(20), 'No files', 0, 0, 100, 200, NULL, NULL);
 		PRAGMA user_version = 1`} {
 		if _, err := db.Exec(q); err != nil {
@@ -177,7 +177,7 @@ func TestUpgrade(t *testing.T) {
 	if s.Len() != 2 || query[int](t, s, `SELECT count(*) FROM files`) != 2 {
 		t.Error("the upgrade lost data")
 	}
-	for q, want := range map[string]int{"ubuntu": 1, "readme": 1, "files : ubuntu": 0, "files": 1} {
+	for q, want := range map[string]int{"ubuntu": 1, "readme": 1, "files : ubuntu": 0, "files": 1, "\u5f71": 1} {
 		if got := search(t, s, q); got != want {
 			t.Errorf("search %q found %d, want %d", q, got, want)
 		}

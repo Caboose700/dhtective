@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,6 +18,8 @@ type Config struct {
 	MetadataConcurrency int
 	MaxFilesPerTorrent  int    // files stored; the largest are kept
 	BlocklistFile       string // empty for none
+	WebPort             int
+	AllowedHosts        []string // lower-case names, without ports
 	LogInterval         time.Duration
 	LogLevel            slog.Level
 }
@@ -35,6 +38,19 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 
 	cfg.BlocklistFile, _ = lookup("BLOCKLIST_FILE")
 
+	hosts, ok := lookup("ALLOWED_HOSTS")
+	if !ok || hosts == "" {
+		hosts = "localhost,127.0.0.1"
+	}
+	for host := range strings.SplitSeq(hosts, ",") {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" || strings.ContainsAny(host, ":/* ") {
+			errs = append(errs, fmt.Errorf("ALLOWED_HOSTS: %q is not a plain host name or IPv4 address", host))
+			continue
+		}
+		cfg.AllowedHosts = append(cfg.AllowedHosts, strings.TrimSuffix(host, "."))
+	}
+
 	integer := func(name string, def, lowest, highest int) int {
 		v, ok := lookup(name)
 		if !ok || v == "" {
@@ -49,6 +65,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	cfg.DHTPort = integer("DHT_PORT", 0, 0, 65535)
 	cfg.DHTQueriesPerSecond = integer("DHT_QPS", 100, 1, 2000)
+	cfg.WebPort = integer("WEB_PORT", 8075, 1, 65535)
 	cfg.MetadataConcurrency = integer("METADATA_CONCURRENCY", 64, 1, 512)
 	cfg.MaxFilesPerTorrent = integer("MAX_FILES_PER_TORRENT", 100, 1, 100_000)
 

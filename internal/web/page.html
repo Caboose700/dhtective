@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{with .Title}}{{.}} – {{end}}dhtective</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+<a class="logo" href="/">dhtective</a>
+<form action="/" method="get" role="search">
+<input type="search" name="q" value="{{.Query}}" maxlength="200" aria-label="Search torrents" placeholder="Search names and files"{{if not .Torrent}} autofocus{{end}}>
+<select name="sort" aria-label="Sort by">
+{{- range .Sorts}}
+<option value="{{.Value}}"{{if eq .Value $.Sort}} selected{{end}}>{{.Label}}</option>
+{{- end}}
+</select>
+<button>Search</button>
+</form>
+</header>
+<main>
+{{- with .Message}}
+<p class="message">{{.}}</p>
+{{- end}}
+{{- with .Torrent}}
+<h1 dir="auto">{{.Name}}</h1>
+<p><a class="button" href="{{$.Magnet}}">Open magnet link</a></p>
+<dl>
+<dt>Infohash</dt><dd><code>{{hex .Hash}}</code></dd>
+<dt>Size</dt><dd>{{bytes .Size}}</dd>
+<dt>Seeders</dt><dd>{{if ge .Seeders 0}}about {{count .Seeders}}{{else}}unknown{{end}}</dd>
+<dt>First seen</dt><dd title="{{utc .FirstSeen}}">{{ago .FirstSeen}}</dd>
+<dt>Last seen</dt><dd title="{{utc .LastSeen}}">{{ago .LastSeen}}</dd>
+<dt>Files</dt><dd>{{count .FileCount}}{{if lt (len $.Files) .FileCount}} (the {{count (len $.Files)}} largest are listed){{end}}</dd>
+</dl>
+<table>
+<thead><tr><th>File</th><th class="n">Size</th></tr></thead>
+<tbody>
+{{- range $.Files}}
+<tr><td class="name" dir="auto">{{.Path}}</td><td class="n">{{bytes .Size}}</td></tr>
+{{- end}}
+</tbody>
+</table>
+{{- end}}
+{{- if .Results}}
+<h1>{{if .Query}}Results{{else}}Newest torrents{{end}}</h1>
+<table>
+<thead><tr><th>Name</th><th class="n">Size</th><th class="n">Files</th><th class="n">Seeders</th><th class="n">First seen</th><th class="n">Last seen</th></tr></thead>
+<tbody>
+{{- range .Results}}
+<tr>
+<td class="name" dir="auto"><a href="/torrent/{{hex .Hash}}">{{.Name}}</a></td>
+<td class="n" data-label="Size">{{bytes .Size}}</td>
+<td class="n" data-label="Files">{{count .FileCount}}</td>
+<td class="n" data-label="Seeders">{{if ge .Seeders 0}}{{count .Seeders}}{{else}}–{{end}}</td>
+<td class="n" data-label="First seen" title="{{utc .FirstSeen}}">{{ago .FirstSeen}}</td>
+<td class="n" data-label="Last seen" title="{{utc .LastSeen}}">{{ago .LastSeen}}</td>
+</tr>
+{{- end}}
+</tbody>
+</table>
+{{- end}}
+{{- if or .Prev .Next}}
+<nav aria-label="Pages">
+{{- with .Prev}}<a class="button" rel="prev" href="{{.}}">Previous</a>{{end}}
+{{- with .Next}}<a class="button" rel="next" href="{{.}}">Next</a>{{end -}}
+</nav>
+{{- end}}
+</main>
+<footer>
+<p>{{count .Total}} torrents indexed. All words must match. Use <code>"exact phrase"</code>, <code>-exclude</code> or <code>prefix*</code>.</p>
+</footer>
+</body>
+</html>
