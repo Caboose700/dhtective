@@ -3,6 +3,7 @@ package dht
 import (
 	"container/heap"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ type Table struct {
 
 type node struct {
 	addr    netip.AddrPort
+	id      wire.Hash
 	due     time.Time // when it may be visited again
 	bep51   bool
 	strikes int
@@ -94,18 +96,18 @@ func (t *Table) Next(now time.Time) (Visit, bool) {
 
 // Answered records a successful visit. The node won't be visited again
 // before due.
-func (t *Table) Answered(addr netip.AddrPort, bep51 bool, due time.Time) {
+func (t *Table) Answered(addr netip.AddrPort, id wire.Hash, bep51 bool, due time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if n, ok := t.known[addr.Addr()]; ok {
-		n.addr, n.bep51, n.strikes = addr, bep51, 0
+		n.addr, n.id, n.bep51, n.strikes = addr, id, bep51, 0
 		t.setDue(n, due)
 		return
 	}
 	if len(t.known) >= t.maxNodes && !t.makeRoom() {
 		return
 	}
-	n := &node{addr: addr, bep51: bep51, due: due}
+	n := &node{addr: addr, id: id, bep51: bep51, due: due}
 	t.known[addr.Addr()] = n
 	heap.Push(&t.due, n)
 }
@@ -174,6 +176,24 @@ func (t *Table) Random(n int) []netip.AddrPort {
 		addrs = append(addrs, node.addr)
 	}
 	return addrs
+}
+
+// Closest returns up to n known nodes, those closest to target first.
+func (t *Table) Closest(target wire.Hash, n int) []wire.Node {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	best := make([]wire.Node, 0, n+1)
+	for _, node := range t.known {
+		if len(best) == n && Distance(target, node.id, best[n-1].ID) >= 0 {
+			continue
+		}
+		i, _ := slices.BinarySearchFunc(best, node.id, func(b wire.Node, id wire.Hash) int {
+			return Distance(target, b.ID, id)
+		})
+		best = slices.Insert(best, i, wire.Node{ID: node.id, Addr: node.addr})
+		best = best[:min(len(best), n)]
+	}
+	return best
 }
 
 // Len returns the number of known nodes and candidates.

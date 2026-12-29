@@ -1,9 +1,10 @@
 // Package crawler finds torrents in the DHT using outbound queries only:
 //
-//	nodes -> sample_infohashes -> get_peers -> metadata -> blocklist -> index -> scrape
+//	nodes -> sample_infohashes -> get_peers -> metadata -> blocklist -> index
 //
 // Queues between the stages are bounded. When a later stage is busy, the
-// earlier ones wait.
+// earlier ones wait. Separately, stored torrents are scraped for their seeders,
+// again and again; the index says which ones are due.
 package crawler
 
 import (
@@ -38,10 +39,11 @@ const (
 	hashQueue          = lowWater + samplers*maxSamplesPerReply
 	peerQueue          = 32
 
-	scrapers      = 16
-	scrapeQueue   = 500
-	enoughScrapes = 4              // estimates to take the median of
-	rescrapeAfter = 24 * time.Hour // when a torrent is seen again
+	scrapers      = 128 // they mostly wait for replies
+	scrapeBatch   = 2000
+	scrapeStart   = 4 // known nodes a scrape starts from
+	enoughScrapes = 4 // estimates to take the median of
+	rescrapeAfter = 24 * time.Hour
 
 	flushInterval = 10 * time.Second
 
@@ -68,10 +70,12 @@ var DefaultBootstrap = []string{
 
 // Index is where torrents are stored.
 type Index interface {
-	Lookup(wire.Hash) (known bool, seedersAt time.Time, err error)
+	Has(wire.Hash) (bool, error)
 	Save(wire.Hash, *metadata.Info) error
-	SetSeeders(wire.Hash, int) error
-	Seen(wire.Hash) // cheap; written by the next Flush
+	// ScrapeDue returns torrents not scraped for maxAge, most urgent first.
+	ScrapeDue(maxAge time.Duration, limit int) ([]wire.Hash, error)
+	SetSeeders(wire.Hash, int) error // negative if nobody knew
+	Seen(wire.Hash)                  // cheap; written by the next Flush
 	Flush() error
 	Len() int64
 }
@@ -102,7 +106,6 @@ type Crawler struct {
 
 	hashes    chan sighting
 	peers     chan swarm
-	scrapes   chan sighting
 	attempted *dht.Recent[wire.Hash] // infohashes looked at recently
 	blocked   *dht.Recent[wire.Hash] // blocklisted ones; never written to disk
 
@@ -112,7 +115,8 @@ type Crawler struct {
 		newHashes, repeats        atomic.Int64
 		noPeers                   atomic.Int64
 		metadataTried, metadataOK atomic.Int64
-		blocked, scraped          atomic.Int64
+		blocked                   atomic.Int64
+		scrapesTried, scraped     atomic.Int64
 		indexErrors, panics       atomic.Int64
 		peersTried                atomic.Int64
 		peerFailures              [metadata.NumReasons]atomic.Int64
@@ -139,7 +143,6 @@ func New(cfg Config) *Crawler {
 		gate:      newGate(),
 		hashes:    make(chan sighting, hashQueue),
 		peers:     make(chan swarm, peerQueue),
-		scrapes:   make(chan sighting, scrapeQueue),
 		attempted: dht.NewRecent[wire.Hash](500_000, 3*time.Hour),
 		blocked:   dht.NewRecent[wire.Hash](500_000, 30*24*time.Hour),
 
@@ -169,7 +172,7 @@ func (c *Crawler) Run(ctx context.Context) {
 	start(c.cfg.MetadataConcurrency, "get_peers", c.lookUp)
 	start(explorers, "exploration", c.explore)
 	start(c.cfg.MetadataConcurrency, "metadata", c.fetch)
-	start(scrapers, "scrape", c.scrape)
+	start(1, "scrape", c.scrapeDue)
 	wg.Go(func() { c.monitor(ctx) })
 	wg.Go(func() {
 		for sleep(ctx, flushInterval) {
@@ -344,7 +347,7 @@ func (c *Crawler) discover(_, period context.Context) {
 	if r.Sampled {
 		revisit = max(r.Interval, minRevisit)
 	}
-	c.table.Answered(visit.Addr, r.Sampled, time.Now().Add(revisit))
+	c.table.Answered(visit.Addr, r.ID, r.Sampled, time.Now().Add(revisit))
 	c.addNodes(r.Nodes)
 	for _, hash := range r.Samples[:min(len(r.Samples), maxSamplesPerReply)] {
 		c.sighted(hash, visit.Addr)
@@ -360,16 +363,13 @@ func (c *Crawler) sighted(hash wire.Hash, from netip.AddrPort) {
 		c.stats.repeats.Add(1)
 		return
 	}
-	known, seedersAt, err := c.cfg.Index.Lookup(hash)
+	known, err := c.cfg.Index.Has(hash)
 	if c.indexError(err) {
 		c.attempted.Remove(hash)
 		return
 	}
 	if known {
 		c.stats.repeats.Add(1)
-		if time.Since(seedersAt) > rescrapeAfter {
-			c.wantScrape(sighting{hash, from})
-		}
 		return
 	}
 	select {
@@ -412,7 +412,9 @@ func (c *Crawler) lookUp(ctx, period context.Context) {
 		return
 	}
 	var peers []netip.AddrPort
-	c.lookup(period, s, wire.GetPeers, func(r *wire.Reply) (enough bool) {
+	// The node that reported the infohash most likely knows its peers.
+	from := []wire.Node{{Addr: s.from}}
+	c.lookup(period, s.hash, from, wire.GetPeers, func(r *wire.Reply) (enough bool) {
 		for _, p := range r.Peers {
 			if len(peers) < maxPeersKept && c.cfg.Allow(p) && !slices.Contains(peers, p) {
 				peers = append(peers, p)
@@ -435,20 +437,21 @@ func (c *Crawler) lookUp(ctx, period context.Context) {
 }
 
 // lookup queries nodes about an infohash until visit has seen enough replies.
-// It starts at the node that reported the infohash, which most likely knows
-// its peers, and moves towards nodes closer to the infohash.
-func (c *Crawler) lookup(ctx context.Context, s sighting, method string, visit func(*wire.Reply) (enough bool)) {
-	next := []wire.Node{{Addr: s.from}}
-	asked := map[netip.Addr]bool{}
+// It starts at the given nodes, which must have different IPs, and moves
+// towards nodes closer to the infohash.
+func (c *Crawler) lookup(ctx context.Context, hash wire.Hash, next []wire.Node, method string, visit func(*wire.Reply) (enough bool)) {
+	asked := map[netip.Addr]bool{} // or about to be
+	for _, n := range next {
+		asked[n.Addr.Addr()] = true
+	}
 	for range maxLookupQueries {
 		if len(next) == 0 || ctx.Err() != nil {
 			return
 		}
 		node := next[0]
 		next = next[1:]
-		asked[node.Addr.Addr()] = true
 
-		r, err := c.cfg.Client.Query(ctx, node.Addr, method, s.hash)
+		r, err := c.cfg.Client.Query(ctx, node.Addr, method, hash)
 		if err != nil {
 			c.queryFailed(node.Addr, err)
 			continue
@@ -464,37 +467,61 @@ func (c *Crawler) lookup(ctx context.Context, s sighting, method string, visit f
 				next = append(next, n)
 			}
 		}
-		slices.SortStableFunc(next, func(a, b wire.Node) int { return dht.Distance(s.hash, a.ID, b.ID) })
+		slices.SortStableFunc(next, func(a, b wire.Node) int { return dht.Distance(hash, a.ID, b.ID) })
 	}
 }
 
-func (c *Crawler) wantScrape(s sighting) {
-	select {
-	case c.scrapes <- s:
-	default: // busy: a later sighting will ask again
+// scrapeDue scrapes one batch of the torrents that need it most. It waits for
+// the whole batch, so that the next one can't contain the same torrents.
+func (c *Crawler) scrapeDue(_, period context.Context) {
+	// Without nodes to ask, every attempt would fail and be recorded.
+	if known, _ := c.table.Len(); known == 0 {
+		sleep(period, time.Second)
+		return
 	}
+	due, err := c.cfg.Index.ScrapeDue(rescrapeAfter, scrapeBatch)
+	if c.indexError(err) || len(due) == 0 {
+		sleep(period, time.Second)
+		return
+	}
+	batch := make(chan wire.Hash, len(due))
+	for _, hash := range due {
+		batch <- hash
+	}
+	close(batch)
+	var wg sync.WaitGroup
+	for range min(scrapers, len(due)) {
+		wg.Go(func() {
+			for hash := range batch {
+				if period.Err() != nil {
+					return
+				}
+				c.safely("scrape", func() { c.scrape(period, hash) })
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // scrape estimates how many seeders a stored torrent has. It uses the median
 // of several nodes' answers, so that no single node can inflate the result.
-func (c *Crawler) scrape(_, period context.Context) {
-	var s sighting
-	select {
-	case s = <-c.scrapes:
-	case <-period.Done():
-		return
-	}
+func (c *Crawler) scrape(period context.Context, hash wire.Hash) {
 	var estimates []int
-	c.lookup(period, s, wire.Scrape, func(r *wire.Reply) (enough bool) {
+	c.lookup(period, hash, c.table.Closest(hash, scrapeStart), wire.Scrape, func(r *wire.Reply) (enough bool) {
 		if r.Seeders >= 0 {
 			estimates = append(estimates, r.Seeders)
 		}
 		return len(estimates) >= enoughScrapes
 	})
-	if len(estimates) == 0 {
-		return
+	if period.Err() != nil {
+		return // interrupted, so not a real attempt
 	}
-	if !c.indexError(c.cfg.Index.SetSeeders(s.hash, median(estimates))) {
+	c.stats.scrapesTried.Add(1)
+	seeders := -1
+	if len(estimates) > 0 {
+		seeders = median(estimates)
+	}
+	if !c.indexError(c.cfg.Index.SetSeeders(hash, seeders)) && seeders >= 0 {
 		c.stats.scraped.Add(1)
 	}
 }
@@ -544,9 +571,7 @@ func (c *Crawler) fetch(_, period context.Context) {
 	info.KeepLargest(c.cfg.MaxFiles)
 	if c.indexError(c.cfg.Index.Save(s.hash, info)) {
 		c.attempted.Remove(s.hash)
-		return
 	}
-	c.wantScrape(s.sighting)
 }
 
 // fetchFrom turns a panic into an error, so the remaining peers get a chance.
@@ -563,12 +588,14 @@ func (c *Crawler) fetchFrom(ctx context.Context, peer netip.AddrPort, hash wire.
 }
 
 func (c *Crawler) logStats(ctx context.Context) {
-	last, lastHashes := time.Now(), int64(0)
+	last, lastHashes, lastSent := time.Now(), int64(0), int64(0)
 	for sleep(ctx, c.cfg.LogInterval) {
 		known, candidates := c.table.Len()
 		now, hashes := time.Now(), c.stats.newHashes.Load()
 		perMinute := float64(hashes-lastHashes) / now.Sub(last).Minutes()
-		last, lastHashes = now, hashes
+		sent := c.cfg.Client.Sent.Load()
+		perSecond := float64(sent-lastSent) / now.Sub(last).Seconds()
+		last, lastHashes, lastSent = now, hashes, sent
 
 		tried, ok := c.stats.metadataTried.Load(), c.stats.metadataOK.Load()
 		success := "n/a"
@@ -586,6 +613,7 @@ func (c *Crawler) logStats(ctx context.Context) {
 			"metadata_ok", ok,
 			"metadata_tried", tried,
 			"metadata_success", success,
+			"queries_per_sec", int64(perSecond),
 			"queries_answered", fmt.Sprintf("%.0f%%", c.cfg.Client.Health.Percent()),
 			"queue", len(c.hashes),
 			"panics", c.stats.panics.Load()+c.cfg.Client.Panics.Load(),
@@ -594,6 +622,7 @@ func (c *Crawler) logStats(ctx context.Context) {
 			"torrents", c.cfg.Index.Len(),
 			"blocked", c.stats.blocked.Load(),
 			"scraped", c.stats.scraped.Load(),
+			"scrapes_tried", c.stats.scrapesTried.Load(),
 			"errors", c.stats.indexErrors.Load(),
 		)
 		failures := func(r metadata.Reason) int64 { return c.stats.peerFailures[r].Load() }

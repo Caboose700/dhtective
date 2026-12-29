@@ -87,6 +87,12 @@ INSERT INTO torrents_fts (rowid, name, files)
 		SELECT group_concat(path, char(10)) FROM files
 		WHERE torrent_id = torrents.id AND path <> torrents.name
 	), '')) FROM torrents;
+`, `
+-- Find the torrents whose seeders are most in need of an estimate. Unlike
+-- seeders_at, scraped_at also counts attempts that nobody answered.
+ALTER TABLE torrents ADD COLUMN scraped_at INTEGER NOT NULL DEFAULT 0;
+UPDATE torrents SET scraped_at = seeders_at WHERE seeders_at IS NOT NULL;
+CREATE INDEX torrents_scraped ON torrents (scraped_at, id DESC);
 `}
 
 // Store is the database. It is safe for concurrent use.
@@ -189,21 +195,10 @@ func (s *Store) Len() int64 {
 	return s.total
 }
 
-// Lookup reports whether a torrent is stored, and when its seeders were last
-// estimated (the zero time if never).
-func (s *Store) Lookup(hash [20]byte) (known bool, seedersAt time.Time, err error) {
-	var at sql.NullInt64
-	err = s.db.QueryRow(`SELECT seeders_at FROM torrents WHERE hash = ?`, hash[:]).Scan(&at)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, time.Time{}, nil
-	}
-	if err != nil {
-		return false, time.Time{}, err
-	}
-	if at.Valid {
-		seedersAt = time.Unix(at.Int64, 0)
-	}
-	return true, seedersAt, nil
+// Has reports whether a torrent is stored.
+func (s *Store) Has(hash [20]byte) (known bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM torrents WHERE hash = ?)`, hash[:]).Scan(&known)
+	return known, err
 }
 
 // Save stores a torrent. If it is already there, only last seen changes.
@@ -253,10 +248,37 @@ func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
 	return err
 }
 
-// SetSeeders stores a new seeder estimate.
+// ScrapeDue returns up to limit torrents that were not scraped in the last
+// maxAge. Those never scraped come first, newest first, and then those whose
+// last scrape is longest ago.
+func (s *Store) ScrapeDue(maxAge time.Duration, limit int) ([][20]byte, error) {
+	rows, err := s.db.Query(`SELECT hash FROM torrents WHERE scraped_at <= ?
+		ORDER BY scraped_at, id DESC LIMIT ?`, s.now().Add(-maxAge).Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var due [][20]byte
+	for rows.Next() {
+		var hash []byte
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		due = append(due, [20]byte(hash)) // the schema checks the length
+	}
+	return due, rows.Err()
+}
+
+// SetSeeders stores the result of a scrape. A negative number means that there
+// was no answer: the previous estimate, if any, is kept.
 func (s *Store) SetSeeders(hash [20]byte, seeders int) error {
-	_, err := s.db.Exec(`UPDATE torrents SET seeders = ?, seeders_at = ? WHERE hash = ?`,
-		seeders, s.now().Unix(), hash[:])
+	now := s.now().Unix()
+	if seeders < 0 {
+		_, err := s.db.Exec(`UPDATE torrents SET scraped_at = ? WHERE hash = ?`, now, hash[:])
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE torrents SET seeders = ?, seeders_at = ?, scraped_at = ? WHERE hash = ?`,
+		seeders, now, now, hash[:])
 	return err
 }
 

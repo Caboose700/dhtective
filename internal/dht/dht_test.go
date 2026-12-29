@@ -186,7 +186,7 @@ func TestTableSchedule(t *testing.T) {
 	if v != (Visit{Addr: addr("8.0.0.1:1")}) {
 		t.Errorf("first visit: %+v", v)
 	}
-	tab.Answered(v.Addr, true, now.Add(6*time.Hour))
+	tab.Answered(v.Addr, wire.Hash{}, true, now.Add(6*time.Hour))
 	tab.Next(now)
 	if v, ok := tab.Next(now.Add(5 * time.Hour)); ok {
 		t.Errorf("visited too soon: %+v", v)
@@ -203,7 +203,7 @@ func TestTableSchedule(t *testing.T) {
 
 func TestTableStrikes(t *testing.T) {
 	tab, a := NewTable(), addr("8.0.0.1:1")
-	tab.Answered(a, true, time.Now())
+	tab.Answered(a, wire.Hash{}, true, time.Now())
 	tab.Silent(a)
 	tab.Silent(a)
 	tab.Forgive()
@@ -226,14 +226,31 @@ func TestTableFull(t *testing.T) {
 	tab := NewTable()
 	tab.maxNodes = 2
 	later := time.Now().Add(time.Hour)
-	tab.Answered(addr("8.0.0.1:1"), true, later)
-	tab.Answered(addr("8.0.0.2:1"), false, later)
-	tab.Answered(addr("8.0.0.3:1"), true, later) // replaces the plain node
-	tab.Answered(addr("8.0.0.4:1"), true, later) // no room
+	tab.Answered(addr("8.0.0.1:1"), wire.Hash{}, true, later)
+	tab.Answered(addr("8.0.0.2:1"), wire.Hash{}, false, later)
+	tab.Answered(addr("8.0.0.3:1"), wire.Hash{}, true, later) // replaces the plain node
+	tab.Answered(addr("8.0.0.4:1"), wire.Hash{}, true, later) // no room
 	for ip, want := range map[string]bool{"8.0.0.1": true, "8.0.0.2": false, "8.0.0.3": true, "8.0.0.4": false} {
 		if _, ok := tab.known[netip.MustParseAddr(ip)]; ok != want {
 			t.Errorf("%s known = %v, want %v", ip, ok, want)
 		}
+	}
+}
+
+func TestTableClosest(t *testing.T) {
+	tab, later := NewTable(), time.Now().Add(time.Hour)
+	if got := tab.Closest(wire.Hash{}, 2); len(got) != 0 {
+		t.Errorf("empty table returned %v", got)
+	}
+	for i, id := range []byte{0x80, 0x11, 0x40, 0x13, 0x10} {
+		tab.Answered(netip.AddrPortFrom(netip.AddrFrom4([4]byte{8, 0, 0, byte(i)}), 1), wire.Hash{id}, true, later)
+	}
+	got := tab.Closest(wire.Hash{0x10}, 3)
+	if len(got) != 3 || got[0].ID[0] != 0x10 || got[1].ID[0] != 0x11 || got[2].ID[0] != 0x13 {
+		t.Fatalf("got %v", got)
+	}
+	if got[0].Addr != addr("8.0.0.4:1") {
+		t.Errorf("closest is at %v", got[0].Addr)
 	}
 }
 

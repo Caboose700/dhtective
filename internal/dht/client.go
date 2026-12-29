@@ -48,6 +48,7 @@ type Client struct {
 	pending map[transaction]chan *wire.Reply
 
 	Health Health
+	Sent   atomic.Int64 // queries
 	Panics atomic.Int64
 }
 
@@ -119,6 +120,8 @@ func (c *Client) Query(ctx context.Context, to netip.AddrPort, method string, ta
 		c.Health.Record(false)
 		return nil, fmt.Errorf("sending to %s: %w", to, err)
 	}
+
+	c.Sent.Add(1)
 
 	timeout := time.NewTimer(c.cfg.Timeout)
 	defer timeout.Stop()

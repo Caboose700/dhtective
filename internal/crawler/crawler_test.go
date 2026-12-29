@@ -106,7 +106,6 @@ type harness struct {
 	found     map[wire.Hash]int
 	seeders   map[wire.Hash]int
 	seen      map[wire.Hash]int
-	stale     bool // whether stored seeder counts are old
 	broken    bool // whether every operation fails
 }
 
@@ -119,14 +118,21 @@ func (h *harness) err() error {
 	return nil
 }
 
-func (h *harness) Lookup(hash wire.Hash) (bool, time.Time, error) {
+func (h *harness) Has(hash wire.Hash) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	at := time.Now()
-	if h.stale {
-		at = time.Time{}
+	return h.found[hash] > 0, h.err()
+}
+
+func (h *harness) ScrapeDue(_ time.Duration, limit int) (due []wire.Hash, _ error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for hash := range h.found {
+		if _, ok := h.seeders[hash]; !ok && len(due) < limit {
+			due = append(due, hash)
+		}
 	}
-	return h.found[hash] > 0, at, h.err()
+	return due, h.err()
 }
 
 func (h *harness) Save(hash wire.Hash, info *metadata.Info) error {
@@ -275,21 +281,33 @@ func TestBlockedLeavesNoTrace(t *testing.T) {
 }
 
 func TestRepeatSightings(t *testing.T) {
-	for _, stale := range []bool{false, true} {
-		h := &harness{found: map[wire.Hash]int{{1}: 1}, seen: map[wire.Hash]int{}, stale: stale}
-		h.Crawler = New(Config{Index: h, Log: slog.New(slog.DiscardHandler)})
-		h.sighted(wire.Hash{1}, netip.AddrPort{})
-		h.sighted(wire.Hash{1}, netip.AddrPort{})
-		if n := h.seen[wire.Hash{1}]; n != 2 {
-			t.Errorf("%d sightings recorded, want 2", n)
-		}
-		if len(h.hashes) != 0 {
-			t.Error("metadata of a stored torrent would be fetched again")
-		}
-		if got := len(h.scrapes) == 1; got != stale {
-			t.Errorf("stale = %v, but scrape queued = %v", stale, got)
-		}
+	h := &harness{found: map[wire.Hash]int{{1}: 1}, seen: map[wire.Hash]int{}}
+	h.Crawler = New(Config{Index: h, Log: slog.New(slog.DiscardHandler)})
+	h.sighted(wire.Hash{1}, netip.AddrPort{})
+	h.sighted(wire.Hash{1}, netip.AddrPort{})
+	if n := h.seen[wire.Hash{1}]; n != 2 {
+		t.Errorf("%d sightings recorded, want 2", n)
 	}
+	if len(h.hashes) != 0 {
+		t.Error("metadata of a stored torrent would be fetched again")
+	}
+}
+
+// TestUnansweredScrape checks that a torrent nobody knows is marked as tried,
+// so that it doesn't hold up the others.
+func TestUnansweredScrape(t *testing.T) {
+	n := newNetwork(t, 4)
+	h := start(t, n, goodFetch)
+	unknown := hashOf(99)
+	h.mu.Lock()
+	h.found[unknown]++
+	h.mu.Unlock()
+	eventually(t, "the attempt is recorded", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		seeders, ok := h.seeders[unknown]
+		return ok && seeders == -1
+	})
 }
 
 func TestIndexErrorsAreRetried(t *testing.T) {

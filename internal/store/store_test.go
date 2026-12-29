@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -54,7 +55,7 @@ func TestSaveAndSightings(t *testing.T) {
 	if mode := query[string](t, s, `PRAGMA journal_mode`); mode != "wal" {
 		t.Errorf("journal mode is %q", mode)
 	}
-	if known, _, err := s.Lookup(hash); known || err != nil {
+	if known, err := s.Has(hash); known || err != nil {
 		t.Fatalf("empty store: known=%v err=%v", known, err)
 	}
 	if err := s.Save(hash, info("First")); err != nil {
@@ -111,21 +112,55 @@ func TestSaveAndSightings(t *testing.T) {
 func TestSeeders(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "test.db"))
 	now := clock(s)
-	hash := [20]byte{1}
-	if err := s.Save(hash, info("x")); err != nil {
-		t.Fatal(err)
+	const day = 24 * time.Hour
+	set := func(hash byte, seeders int) {
+		t.Helper()
+		if err := s.SetSeeders([20]byte{hash}, seeders); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if known, at, err := s.Lookup(hash); !known || !at.IsZero() || err != nil {
-		t.Errorf("before: %v %v %v", known, at, err)
+	due := func(want ...byte) {
+		t.Helper()
+		hashes, err := s.ScrapeDue(day, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []byte
+		for _, h := range hashes {
+			got = append(got, h[0])
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("due: %v, want %v", got, want)
+		}
 	}
-	if err := s.SetSeeders(hash, 42); err != nil {
-		t.Fatal(err)
+	for i := range 4 {
+		if err := s.Save([20]byte{byte(i + 1)}, info("x")); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if known, at, err := s.Lookup(hash); !known || !at.Equal(*now) || err != nil {
-		t.Errorf("after: %v %v %v", known, at, err)
+	if known, err := s.Has([20]byte{1}); !known || err != nil {
+		t.Errorf("known=%v err=%v", known, err)
 	}
-	if n := query[int](t, s, `SELECT seeders FROM torrents`); n != 42 {
-		t.Errorf("seeders = %d", n)
+	due(4, 3, 2) // never scraped: newest first, up to the limit
+
+	set(4, 42)
+	set(3, -1) // nobody answered, but it was tried
+	due(2, 1)
+	if n := query[int](t, s, `SELECT count(*) FROM torrents WHERE seeders IS NULL AND seeders_at IS NULL`); n != 3 {
+		t.Errorf("%d torrents without an estimate, want 3", n)
+	}
+
+	*now = now.Add(time.Hour)
+	set(2, 0)
+	set(1, 7)
+	due()
+
+	*now = now.Add(day)
+	due(4, 3, 2) // the oldest scrapes first
+	set(4, -1)
+	hash := [20]byte{4}
+	if n := query[int](t, s, `SELECT seeders FROM torrents WHERE hash = ?`, hash[:]); n != 42 {
+		t.Errorf("a failed scrape changed the estimate to %d", n)
 	}
 }
 
@@ -176,6 +211,12 @@ func TestUpgrade(t *testing.T) {
 	s := open(t, path)
 	if s.Len() != 2 || query[int](t, s, `SELECT count(*) FROM files`) != 2 {
 		t.Error("the upgrade lost data")
+	}
+	if at := query[int](t, s, `SELECT scraped_at FROM torrents WHERE id = 7`); at != 200 {
+		t.Errorf("scraped_at = %d after the upgrade, want 200", at)
+	}
+	if due, err := s.ScrapeDue(0, 1); err != nil || len(due) != 1 || due[0] == ([20]byte{}) {
+		t.Errorf("the torrent without an estimate is not due first: %v %v", due, err)
 	}
 	for q, want := range map[string]int{"ubuntu": 1, "readme": 1, "files : ubuntu": 0, "files": 1, "\u5f71": 1} {
 		if got := search(t, s, q); got != want {
