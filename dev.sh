@@ -5,7 +5,7 @@ set -euo pipefail
 readonly NAME=dhtective
 readonly IMAGE=localhost/dhtective:latest
 readonly DATA_VOLUME=dhtective-data
-readonly GLUETUN=sabrina-gluetun
+readonly GLUETUN=${GLUETUN_CONTAINER:-gluetun} # name of the running gluetun container
 
 readonly GO_IMAGE=docker.io/library/golang:1.27.5-trixie # same as Containerfile
 readonly GOVULNCHECK=golang.org/x/vuln/cmd/govulncheck@v1.11.0
@@ -26,9 +26,11 @@ Usage: ./dev.sh COMMAND
   build   build the container image
   test    vet, race tests, short fuzz runs and govulncheck, in a container
   tidy    go mod tidy and gofmt (the only command that can write to the project)
-  run     start the crawler inside sabrina-gluetun's network
+  run     start the crawler inside the gluetun container's network
   logs    show the crawler's logs (follows when run in a terminal)
   stop    stop and remove the crawler container
+
+Set GLUETUN_CONTAINER if your gluetun container is not named "gluetun".
 EOF
     exit 2
 }
@@ -122,15 +124,14 @@ cmd_test() {
 }
 
 cmd_tidy() {
-    local path
+    # Keep the container from changing these. A fresh clone has no .claude.
+    local path protected=()
     for path in .git .claude dev.sh; do
-        [[ -e $PROJECT/$path ]] || die "$path is missing, so it can't be protected"
+        [[ ! -e $PROJECT/$path ]] || protected+=(--volume "$PROJECT/$path:/project/$path:ro,z")
     done
     podman run "${GO_OPTS[@]}" \
         --volume "$PROJECT:/project:rw,z" \
-        --volume "$PROJECT/.git:/project/.git:ro,z" \
-        --volume "$PROJECT/.claude:/project/.claude:ro,z" \
-        --volume "$PROJECT/dev.sh:/project/dev.sh:ro,z" \
+        "${protected[@]}" \
         --workdir /project \
         "$GO_IMAGE" bash -euo pipefail -c 'go mod tidy && gofmt -l -w cmd internal'
 }
@@ -138,8 +139,8 @@ cmd_tidy() {
 cmd_run() {
     local running
     running=$(podman container inspect --format '{{.State.Running}}' "$GLUETUN") ||
-        die "could not check $GLUETUN; see Podman's error above"
-    [[ $running == true ]] || die "$GLUETUN is not running. Start it yourself, then try again."
+        die "could not check $GLUETUN; see Podman's error above. Set GLUETUN_CONTAINER if it has another name."
+    [[ $running == true ]] || die "$GLUETUN is not running. Start it yourself, or set GLUETUN_CONTAINER to the right name."
     podman image exists "$IMAGE" || die "no image yet; run ./dev.sh build first"
 
     if podman container exists "$NAME"; then
