@@ -1,5 +1,7 @@
 # dhtective
 
+*Pronounced "detective". The "h" is silent.*
+
 A small, self-hosted search engine for the BitTorrent DHT. It finds torrents by
 asking DHT nodes what they know about, fetches each torrent's name and file list
 from peers, and puts the result in a local database with a simple search page.
