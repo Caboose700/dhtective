@@ -22,6 +22,7 @@ import (
 type fakeIndex struct {
 	count   int
 	name    string
+	v1, v2  []byte
 	err     error
 	queries []string
 }
@@ -34,16 +35,17 @@ func (f *fakeIndex) Search(_ context.Context, query string, sort store.Sort, lim
 	var found []store.Torrent
 	for i := offset; i < f.count && len(found) < limit; i++ {
 		found = append(found, store.Torrent{Hash: [20]byte{0xab}, Name: f.name, Size: 2048, FileCount: 1234,
-			FirstSeen: time.Now().Add(-3 * time.Hour), LastSeen: time.Now(), Seeders: -1})
+			FirstSeen: time.Now().Add(-3 * time.Hour), LastSeen: time.Now(), Seeders: -1, V1: f.v1, V2: f.v2})
 	}
 	return found, nil
 }
 
-func (f *fakeIndex) Get(_ context.Context, hash [20]byte) (*store.Torrent, []metadata.File, error) {
-	if hash != [20]byte{0xab} {
+func (f *fakeIndex) Get(_ context.Context, hash []byte) (*store.Torrent, []metadata.File, error) {
+	known := [20]byte{0xab}
+	if !bytes.Equal(hash, known[:]) && !bytes.Equal(hash, f.v1) && !bytes.Equal(hash, f.v2) {
 		return nil, nil, f.err
 	}
-	return &store.Torrent{Hash: hash, Name: f.name, FileCount: 2, Seeders: 7},
+	return &store.Torrent{Hash: known, Name: f.name, FileCount: 2, Seeders: 7, V1: f.v1, V2: f.v2},
 		[]metadata.File{{Path: f.name, Size: 1}}, f.err
 }
 
@@ -131,6 +133,46 @@ func TestMagnet(t *testing.T) {
 		got := magnet(&store.Torrent{Hash: [20]byte{0xab}, Name: "a b", V1: c.v1, V2: c.v2})
 		if want := "magnet:?" + c.want + "&dn=a+b"; string(got) != want {
 			t.Errorf("%s: %s, want %s", name, got, want)
+		}
+	}
+}
+
+func TestInfohashes(t *testing.T) {
+	v1, v2 := bytes.Repeat([]byte{0x11}, 20), bytes.Repeat([]byte{0x22}, 32)
+	hex1, hex2, short := strings.Repeat("11", 20), strings.Repeat("22", 32), "ab"+strings.Repeat("00", 19)
+	const label1, label2 = "<dt>Infohash (v1)</dt><dd><code>", "<dt>Infohash (v2)</dt><dd><code>"
+	for name, c := range map[string]struct {
+		v1, v2  []byte
+		link    string
+		targets []string
+		shown   []string
+		hidden  []string
+	}{
+		"v1":     {v1, nil, hex1, []string{hex1}, []string{label1 + hex1 + "<"}, []string{label2, short}},
+		"v2":     {nil, v2, hex2, []string{hex2, short}, []string{label2 + hex2 + "<"}, []string{label1, short}},
+		"hybrid": {v1, v2, hex1, []string{hex1, hex2}, []string{label1 + hex1 + "<", label2 + hex2 + "<"}, []string{short}},
+		"old":    {nil, nil, short, []string{short}, []string{"<dt>Infohash</dt><dd><code>" + short + "<"}, []string{label1, label2}},
+	} {
+		index := &fakeIndex{count: 1, name: "x", v1: c.v1, v2: c.v2}
+		if body := get(index, "/").Body.String(); !strings.Contains(body, `href="/torrent/`+c.link+`"`) {
+			t.Errorf("%s: wrong link in the results:\n%s", name, body)
+		}
+		for _, target := range c.targets {
+			w := get(index, "/torrent/"+target)
+			body := w.Body.String()
+			if w.Code != 200 {
+				t.Errorf("%s: status %d for %s", name, w.Code, target)
+			}
+			for _, want := range c.shown {
+				if !strings.Contains(body, want) {
+					t.Errorf("%s: missing %q:\n%s", name, want, body)
+				}
+			}
+			for _, not := range c.hidden {
+				if strings.Contains(body, not) {
+					t.Errorf("%s: unexpected %q:\n%s", name, not, body)
+				}
+			}
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
@@ -118,19 +119,90 @@ func TestSearchRejects(t *testing.T) {
 }
 
 func TestGet(t *testing.T) {
+	key := func(b byte) []byte { return append([]byte{b}, make([]byte, 19)...) }
 	s := library(t)
-	tor, files, err := s.Get(context.Background(), [20]byte{1})
+	tor, files, err := s.Get(context.Background(), key(1))
 	if err != nil || tor == nil {
 		t.Fatal(tor, err)
 	}
 	if tor.Name != "Debian.12.netinst" || tor.Seeders != 50 || len(files) != 1 || files[0].Path != "debian.iso" {
 		t.Errorf("got %+v %+v", tor, files)
 	}
-	if tor, _, _ := s.Get(context.Background(), [20]byte{4}); tor.Seeders != -1 {
+	if tor, _, _ := s.Get(context.Background(), key(4)); tor.Seeders != -1 {
 		t.Errorf("unknown seeders became %d", tor.Seeders)
 	}
-	if tor, _, err := s.Get(context.Background(), [20]byte{99}); tor != nil || err != nil {
+	if tor, _, err := s.Get(context.Background(), key(99)); tor != nil || err != nil {
 		t.Errorf("missing torrent: %v %v", tor, err)
+	}
+}
+
+func TestGetByEitherHash(t *testing.T) {
+	s := library(t)
+	fill := func(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
+	for _, tor := range []struct {
+		name   string
+		hash   []byte
+		v1, v2 []byte
+	}{
+		{"v1", fill(0x11, 20), fill(0x11, 20), nil},
+		{"v2", fill(0x22, 20), nil, fill(0x22, 32)},
+		{"hybrid by v1", fill(0x33, 20), fill(0x33, 20), fill(0x34, 32)},
+		{"hybrid by v2", fill(0x44, 20), fill(0x43, 20), fill(0x44, 32)},
+		{"twice, second", fill(0x56, 20), fill(0x55, 20), fill(0x56, 32)},
+		{"twice, first", fill(0x55, 20), fill(0x55, 20), fill(0x56, 32)},
+		{"old", fill(0x66, 20), nil, nil},
+	} {
+		if err := s.Save([20]byte(tor.hash), &metadata.Info{Name: tor.name, V1: tor.v1, V2: tor.v2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		hash []byte
+		want string
+	}{
+		{fill(0x11, 20), "v1"},
+		{fill(0x11, 32), ""}, // only starts like a v1 torrent's hash
+		{fill(0x22, 32), "v2"},
+		{fill(0x22, 20), "v2"},
+		{append(fill(0x22, 31), 0), ""}, // only the start is right
+		{fill(0x33, 20), "hybrid by v1"},
+		{fill(0x34, 32), "hybrid by v1"},
+		{fill(0x43, 20), "hybrid by v2"},
+		{fill(0x44, 32), "hybrid by v2"},
+		{fill(0x55, 20), "twice, first"},
+		{fill(0x56, 32), "twice, first"},
+		{fill(0x66, 20), "old"},
+		{fill(0x66, 32), "old"},
+		{fill(0x77, 32), ""},
+		{fill(0x11, 3), ""},
+	} {
+		tor, _, err := s.Get(context.Background(), c.hash)
+		got := ""
+		if tor != nil {
+			got = tor.Name
+		}
+		if got != c.want || err != nil {
+			t.Errorf("%x found %q, want %q; err=%v", c.hash, got, c.want, err)
+		}
+	}
+
+	rows, err := s.read.Query(`EXPLAIN QUERY PLAN `+getQuery, fill(0x11, 20), fill(0x11, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, parent, unused int
+		var step string
+		if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
+			t.Fatal(err)
+		}
+		if step == "SCAN t" || strings.HasPrefix(step, "SCAN torrents") {
+			t.Errorf("looking up a torrent reads the whole table: %s", step)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 

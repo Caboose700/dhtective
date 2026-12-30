@@ -239,7 +239,7 @@ func TestUpgrade(t *testing.T) {
 	if known, err := s.Has(hash); !known || err != nil {
 		t.Errorf("after fetching again: known=%v err=%v", known, err)
 	}
-	tor, files, err := s.Get(context.Background(), hash)
+	tor, files, err := s.Get(context.Background(), hash[:])
 	if err != nil {
 		t.Fatal(err)
 	}

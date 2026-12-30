@@ -35,7 +35,7 @@ var assets embed.FS
 // Index is what the pages show.
 type Index interface {
 	Search(ctx context.Context, query string, sort store.Sort, limit, offset int) ([]store.Torrent, error)
-	Get(ctx context.Context, hash [20]byte) (*store.Torrent, []metadata.File, error)
+	Get(ctx context.Context, hash []byte) (*store.Torrent, []metadata.File, error)
 	Len() int64
 }
 
@@ -62,7 +62,7 @@ func Handler(index Index, allowedHosts []string, log *slog.Logger) http.Handler 
 			"ago":   func(t time.Time) string { return formatAge(time.Since(t), t) },
 			"utc":   func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
 			"count": formatCount,
-			"hex":   func(h [20]byte) string { return hex.EncodeToString(h[:]) },
+			"hex":   hex.EncodeToString,
 		}).ParseFS(assets, "page.html")),
 	}
 	mux := http.NewServeMux()
@@ -205,13 +205,13 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) torrent(w http.ResponseWriter, r *http.Request) {
 	raw, err := hex.DecodeString(r.PathValue("hash"))
-	if err != nil || len(raw) != 20 {
+	if err != nil || len(raw) != 20 && len(raw) != 32 {
 		s.fail(w, http.StatusNotFound, "That is not a valid infohash.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
 	defer cancel()
-	t, files, err := s.index.Get(ctx, [20]byte(raw))
+	t, files, err := s.index.Get(ctx, raw)
 	if err != nil {
 		s.searchFailed(w, ctx, err)
 		return

@@ -42,6 +42,19 @@ type Torrent struct {
 	V1, V2 []byte
 }
 
+// Infohash returns the hash to refer to the torrent by: the full v1 one if it
+// has that, or else the full v2 one. If neither is known it is Hash, which may
+// be a shortened v2 one.
+func (t Torrent) Infohash() []byte {
+	switch {
+	case t.V1 != nil:
+		return t.V1
+	case t.V2 != nil:
+		return t.V2
+	}
+	return t.Hash[:]
+}
+
 // Sort is an order of search results.
 type Sort string
 
@@ -127,10 +140,26 @@ func (s *Store) Search(ctx context.Context, query string, sort Sort, limit, offs
 	return found, rows.Err()
 }
 
-// Get returns one torrent and its stored files, or nil if it is unknown.
-func (s *Store) Get(ctx context.Context, hash [20]byte) (*Torrent, []metadata.File, error) {
+// getQuery finds a torrent by an infohash (?2) or the 20 bytes that the DHT uses
+// for it (?1). The 20 bytes of a full v2 hash only count for torrents stored by
+// an older version, whose full hashes are unknown. A hybrid may be stored under
+// each of its hashes; whichever is asked for, the one under its v1 hash is
+// preferred.
+const getQuery = `SELECT ` + columns + `, t.id FROM torrents t WHERE t.id IN (
+		SELECT id FROM torrents WHERE hash = ?1 AND (length(?2) = 20 OR (v1 IS NULL AND v2 IS NULL))
+		UNION ALL SELECT id FROM torrents WHERE v1 = ?2 AND v2 IS NOT NULL
+		UNION ALL SELECT id FROM torrents WHERE v2 = ?2
+	) ORDER BY t.hash = t.v1 DESC, t.id LIMIT 1`
+
+// Get returns one torrent and its stored files, or nil if it is unknown. The
+// hash is a v1 infohash, a v2 one, or a v2 one cut to 20 bytes if the torrent
+// was found under that.
+func (s *Store) Get(ctx context.Context, hash []byte) (*Torrent, []metadata.File, error) {
+	if len(hash) != 20 && len(hash) != 32 {
+		return nil, nil, nil
+	}
 	var id int64
-	t, err := scan(s.read.QueryRowContext(ctx, `SELECT `+columns+`, t.id FROM torrents t WHERE t.hash = ?`, hash[:]), &id)
+	t, err := scan(s.read.QueryRowContext(ctx, getQuery, hash[:20], hash), &id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
 	}

@@ -99,6 +99,11 @@ CREATE INDEX torrents_scraped ON torrents (scraped_at, id DESC);
 -- metadata is fetched again.
 ALTER TABLE torrents ADD COLUMN v1 BLOB CHECK (length(v1) = 20);
 ALTER TABLE torrents ADD COLUMN v2 BLOB CHECK (length(v2) = 32);
+`, `
+-- Find torrents by either full infohash. A v1 torrent's v1 is the same as its
+-- hash, which has an index already, so only hybrids need the first one.
+CREATE INDEX torrents_v1 ON torrents (v1) WHERE v2 IS NOT NULL;
+CREATE INDEX torrents_v2 ON torrents (v2) WHERE v2 IS NOT NULL;
 `}
 
 // Store is the database. It is safe for concurrent use.

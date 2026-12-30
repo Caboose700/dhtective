@@ -27,7 +27,15 @@
 <h1 dir="auto">{{.Name}}</h1>
 <p><a class="button" href="{{$.Magnet}}">Open magnet link</a></p>
 <dl>
-<dt>Infohash</dt><dd><code>{{hex .Hash}}</code></dd>
+{{- with .V1}}
+<dt>Infohash (v1)</dt><dd><code>{{hex .}}</code></dd>
+{{- end}}
+{{- with .V2}}
+<dt>Infohash (v2)</dt><dd><code>{{hex .}}</code></dd>
+{{- end}}
+{{- if not (or .V1 .V2)}}
+<dt>Infohash</dt><dd><code>{{hex .Infohash}}</code></dd>
+{{- end}}
 <dt>Size</dt><dd>{{bytes .Size}}</dd>
 <dt>Seeders</dt><dd>{{if ge .Seeders 0}}about {{count .Seeders}}{{else}}unknown{{end}}</dd>
 <dt>First seen</dt><dd title="{{utc .FirstSeen}}">{{ago .FirstSeen}}</dd>
@@ -50,7 +58,7 @@
 <tbody>
 {{- range .Results}}
 <tr>
-<td class="name" dir="auto"><a href="/torrent/{{hex .Hash}}">{{.Name}}</a></td>
+<td class="name" dir="auto"><a href="/torrent/{{hex .Infohash}}">{{.Name}}</a></td>
 <td class="n" data-label="Size">{{bytes .Size}}</td>
 <td class="n" data-label="Files">{{count .FileCount}}</td>
 <td class="n" data-label="Seeders">{{if ge .Seeders 0}}{{count .Seeders}}{{else}}–{{end}}</td>
