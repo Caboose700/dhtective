@@ -112,13 +112,16 @@ type Store struct {
 	read *sql.DB // read-only connections, for the web interface
 	now  func() time.Time
 
+	maxFiles int // stored per torrent
+
 	mu    sync.Mutex
 	seen  map[[20]byte]int64 // sightings not yet written, with their times
 	total int64
 }
 
-// Open opens the database, creating or upgrading it as needed.
-func Open(path string) (*Store, error) {
+// Open opens the database, creating or upgrading it as needed. It stores up
+// to maxFiles files per torrent.
+func Open(path string, maxFiles int) (*Store, error) {
 	db, err := connect(path, url.Values{
 		"_txlock": {"immediate"},
 		"_pragma": {
@@ -133,7 +136,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // SQLite allows only one writer anyway
-	s := &Store{db: db, now: time.Now, seen: map[[20]byte]int64{}}
+	s := &Store{db: db, now: time.Now, maxFiles: maxFiles, seen: map[[20]byte]int64{}}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("preparing %s: %w", path, err)
@@ -207,17 +210,21 @@ func (s *Store) Len() int64 {
 }
 
 // Has reports whether a torrent is stored completely. It is false for those
-// stored by older versions without their full infohashes, so that they are
-// fetched again.
+// stored by older versions without their full infohashes, and for those stored
+// with fewer files than the limit now allows, so that they are fetched again.
 func (s *Store) Has(hash [20]byte) (known bool, err error) {
 	err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM torrents
-		WHERE hash = ? AND (v1 IS NOT NULL OR v2 IS NOT NULL))`, hash[:]).Scan(&known)
+		WHERE hash = ? AND (v1 IS NOT NULL OR v2 IS NOT NULL)
+		AND (SELECT count(*) FROM files WHERE torrent_id = id) >= min(file_count, ?))`,
+		hash[:], s.maxFiles).Scan(&known)
 	return known, err
 }
 
-// Save stores a torrent. If it is already there, only last seen and the full
-// infohashes change.
+// Save stores a torrent with its largest files, up to the limit; info.Files is
+// shortened to those. If the torrent is already there, only last seen and the
+// full infohashes change, and the files if there are now more of them.
 func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
+	info.KeepLargest(s.maxFiles)
 	now := s.now().Unix()
 	added := false
 	err := s.inTx(func(tx *sql.Tx) error {
@@ -229,38 +236,57 @@ func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (hash) DO NOTHING RETURNING id`,
 			hash[:], info.Name, info.Size, info.FileCount, now, now, info.V1, info.V2).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			_, err = tx.Exec(`UPDATE torrents SET last_seen = max(last_seen, ?), v1 = ?, v2 = ? WHERE hash = ?`,
-				now, info.V1, info.V2, hash[:])
+		if err == nil {
+			added = true
+			return saveFiles(tx, id, info.Name, info.Files)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if err != nil {
+
+		var name string
+		var stored int
+		err = tx.QueryRow(`UPDATE torrents SET last_seen = max(last_seen, ?), v1 = ?, v2 = ? WHERE hash = ?
+			RETURNING id, name, (SELECT count(*) FROM files WHERE torrent_id = id)`,
+			now, info.V1, info.V2, hash[:]).Scan(&id, &name, &stored)
+		if err != nil || len(info.Files) <= stored {
 			return err
 		}
-		added = true
-		insert, err := tx.Prepare(`INSERT INTO files (torrent_id, n, path, size) VALUES (?, ?, ?, ?)`)
-		if err != nil {
+		if _, err := tx.Exec(`DELETE FROM files WHERE torrent_id = ?`, id); err != nil {
 			return err
 		}
-		defer insert.Close()
-		var paths []string
-		for n, f := range info.Files {
-			if _, err := insert.Exec(id, n, f.Path, f.Size); err != nil {
-				return err
-			}
-			if f.Path != info.Name { // as in most single-file torrents
-				paths = append(paths, f.Path)
-			}
+		if _, err := tx.Exec(`DELETE FROM torrents_fts WHERE rowid = ?`, id); err != nil {
+			return err
 		}
-		_, err = tx.Exec(`INSERT INTO torrents_fts (rowid, name, files) VALUES (?, ?, ?)`,
-			id, text.Separate(info.Name), text.Separate(strings.Join(paths, "\n")))
-		return err
+		return saveFiles(tx, id, name, info.Files)
 	})
 	if err == nil && added {
 		s.mu.Lock()
 		s.total++
 		s.mu.Unlock()
 	}
+	return err
+}
+
+// saveFiles stores the files of a torrent that has none, and makes the torrent
+// searchable.
+func saveFiles(tx *sql.Tx, id int64, name string, files []metadata.File) error {
+	insert, err := tx.Prepare(`INSERT INTO files (torrent_id, n, path, size) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	var paths []string
+	for n, f := range files {
+		if _, err := insert.Exec(id, n, f.Path, f.Size); err != nil {
+			return err
+		}
+		if f.Path != name { // as in most single-file torrents
+			paths = append(paths, f.Path)
+		}
+	}
+	_, err = tx.Exec(`INSERT INTO torrents_fts (rowid, name, files) VALUES (?, ?, ?)`,
+		id, text.Separate(name), text.Separate(strings.Join(paths, "\n")))
 	return err
 }
 

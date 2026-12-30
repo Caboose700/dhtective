@@ -135,10 +135,7 @@ func (h *harness) ScrapeDue(_ time.Duration, limit int) (due []wire.Hash, _ erro
 	return due, h.err()
 }
 
-func (h *harness) Save(hash wire.Hash, info *metadata.Info) error {
-	if len(info.Files) > h.cfg.MaxFiles {
-		return errors.New("too many files")
-	}
+func (h *harness) Save(hash wire.Hash, _ *metadata.Info) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.broken {
@@ -199,7 +196,6 @@ func start(t *testing.T, n *network, fetch fetchFunc) *harness {
 		Bootstrap:           []string{n.addrs[0].String()},
 		MetadataConcurrency: 4,
 		ScrapeConcurrency:   4,
-		MaxFiles:            1,
 		CheckInterval:       20 * time.Millisecond,
 		RetryInterval:       50 * time.Millisecond,
 		LogInterval:         10 * time.Millisecond,

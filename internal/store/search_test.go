@@ -14,7 +14,7 @@ import (
 
 func library(t testing.TB) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"), 100)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -78,7 +78,7 @@ in your shell, for example `DHT_QPS=50 ./dev.sh run`.
 | `DHT_QPS` | `100` | Maximum DHT queries per second. |
 | `METADATA_CONCURRENCY` | `64` | How many torrents' metadata to fetch at once. |
 | `SCRAPE_CONCURRENCY` | `128` | How many torrents' seeders to count at once. Shares `DHT_QPS` with the rest of the crawler. |
-| `MAX_FILES_PER_TORRENT` | `100` | Files stored per torrent; the largest are kept. |
+| `MAX_FILES_PER_TORRENT` | `100` | Files stored per torrent; the largest are kept. After raising it, torrents already in the index get their missing files when they are seen again and a peer still has their metadata. Lowering it only affects new torrents. |
 | `WEB_PORT` | `8075` | Port of the search page. |
 | `ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated host names or IPv4 addresses, without ports, that the page may be opened under. |
 | `LOG_INTERVAL` | `30s` | How often statistics are logged. |

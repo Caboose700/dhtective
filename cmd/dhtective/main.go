@@ -53,7 +53,7 @@ func run() (err error) {
 		}
 	}
 
-	index, err := store.Open(databasePath)
+	index, err := store.Open(databasePath, cfg.MaxFilesPerTorrent)
 	if err != nil {
 		return fmt.Errorf("opening the database: %w", err)
 	}
@@ -99,7 +99,6 @@ func run() (err error) {
 		Bootstrap:           crawler.DefaultBootstrap,
 		MetadataConcurrency: cfg.MetadataConcurrency,
 		ScrapeConcurrency:   cfg.ScrapeConcurrency,
-		MaxFiles:            cfg.MaxFilesPerTorrent,
 		CheckInterval:       2 * time.Second,
 		RetryInterval:       15 * time.Second,
 		LogInterval:         cfg.LogInterval,

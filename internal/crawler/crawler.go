@@ -70,6 +70,7 @@ var DefaultBootstrap = []string{
 // Index is where torrents are stored.
 type Index interface {
 	Has(wire.Hash) (bool, error) // false if it should be fetched, even again
+	// Save may shorten the list of files.
 	Save(wire.Hash, *metadata.Info) error
 	// ScrapeDue returns torrents not scraped for maxAge, most urgent first.
 	ScrapeDue(maxAge time.Duration, limit int) ([]wire.Hash, error)
@@ -90,7 +91,6 @@ type Config struct {
 	Bootstrap           []string
 	MetadataConcurrency int
 	ScrapeConcurrency   int
-	MaxFiles            int           // stored per torrent
 	CheckInterval       time.Duration // how often connectivity is checked
 	RetryInterval       time.Duration // how long to wait between bootstrap attempts
 	LogInterval         time.Duration
@@ -562,13 +562,12 @@ func (c *Crawler) fetch(_, period context.Context) {
 		return
 	}
 	c.stats.metadataOK.Add(1)
+	// Before Save, so that the blocklist sees every file name.
 	if c.cfg.Blocked(info) {
 		c.blocked.Add(s.hash)
 		c.stats.blocked.Add(1)
 		return
 	}
-	// Only now, so that the blocklist has seen every file name.
-	info.KeepLargest(c.cfg.MaxFiles)
 	if c.indexError(c.cfg.Index.Save(s.hash, info)) {
 		c.attempted.Remove(s.hash)
 	}

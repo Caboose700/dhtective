@@ -14,7 +14,7 @@ import (
 
 func open(t *testing.T, path string) *Store {
 	t.Helper()
-	s, err := Open(path)
+	s, err := Open(path, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +109,91 @@ func TestSaveAndSightings(t *testing.T) {
 	if s.Len() != 1 {
 		t.Errorf("Len = %d after reopening", s.Len())
 	}
+}
+
+func TestChangedFileLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	hash, small := [20]byte{1}, [20]byte{2}
+	var s *Store
+	reopen := func(maxFiles int) {
+		t.Helper()
+		if s != nil {
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var err error
+		if s, err = Open(path, maxFiles); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() { s.Close() }()
+	save := func(hash [20]byte, name string, files ...metadata.File) {
+		t.Helper()
+		if err := s.Save(hash, &metadata.Info{Name: name, Size: 10, FileCount: len(files),
+			V1: make([]byte, 20), Files: files}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(step string, wantKnown bool, wantFiles ...string) {
+		t.Helper()
+		if known, err := s.Has(hash); known != wantKnown || err != nil {
+			t.Errorf("%s: known=%v err=%v, want %v", step, known, err, wantKnown)
+		}
+		if known, err := s.Has(small); !known || err != nil {
+			t.Errorf("%s: the torrent with all its files: known=%v err=%v", step, known, err)
+		}
+		_, files, err := s.Get(context.Background(), hash[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, f := range files {
+			got = append(got, f.Path)
+		}
+		if !slices.Equal(got, wantFiles) {
+			t.Errorf("%s: files %v, want %v", step, got, wantFiles)
+		}
+		for _, word := range []string{"alpha", "beta", "gamma", "delta"} {
+			want := 0
+			if slices.Contains(wantFiles, word) {
+				want = 1
+			}
+			if n := search(t, s, word); n != want {
+				t.Errorf("%s: search %q found %d, want %d", step, word, n, want)
+			}
+		}
+		if search(t, s, "pack") != 1 || s.Len() != 2 {
+			t.Errorf("%s: the torrent is not stored exactly once", step)
+		}
+	}
+
+	// Always the whole torrent, as the crawler passes it.
+	savePack := func() {
+		t.Helper()
+		save(hash, "Pack", metadata.File{Path: "alpha", Size: 2}, metadata.File{Path: "beta", Size: 4},
+			metadata.File{Path: "gamma", Size: 1}, metadata.File{Path: "delta", Size: 3})
+	}
+
+	reopen(2)
+	savePack()
+	save(small, "Small", metadata.File{Path: "only", Size: 10})
+	check("saved", true, "beta", "delta")
+
+	reopen(3)
+	check("raised", false, "beta", "delta")
+	savePack()
+	check("fetched again", true, "alpha", "beta", "delta")
+
+	reopen(1)
+	check("lowered", true, "alpha", "beta", "delta")
+	savePack()
+	check("saved with a lower limit", true, "alpha", "beta", "delta")
+
+	reopen(100) // more than the torrent has
+	check("raised again", false, "alpha", "beta", "delta")
+	savePack()
+	check("complete", true, "alpha", "beta", "gamma", "delta")
 }
 
 func TestSeeders(t *testing.T) {
@@ -260,7 +345,7 @@ func TestHostileText(t *testing.T) {
 }
 
 func TestFlushFailureKeepsSightings(t *testing.T) {
-	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +366,7 @@ func TestNewerDatabaseRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	if s, err := Open(path); err == nil {
+	if s, err := Open(path, 2); err == nil {
 		s.Close()
 		t.Error("a database from a newer version was opened")
 	}
