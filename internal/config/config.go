@@ -16,6 +16,7 @@ type Config struct {
 	DHTPort             int // 0 lets the OS choose
 	DHTQueriesPerSecond int
 	MetadataConcurrency int
+	ScrapeConcurrency   int
 	MaxFilesPerTorrent  int    // files stored; the largest are kept
 	BlocklistFile       string // empty for none
 	WebPort             int
@@ -67,6 +68,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	cfg.DHTQueriesPerSecond = integer("DHT_QPS", 100, 1, 2000)
 	cfg.WebPort = integer("WEB_PORT", 8075, 1, 65535)
 	cfg.MetadataConcurrency = integer("METADATA_CONCURRENCY", 64, 1, 512)
+	cfg.ScrapeConcurrency = integer("SCRAPE_CONCURRENCY", 128, 1, 512)
 	cfg.MaxFilesPerTorrent = integer("MAX_FILES_PER_TORRENT", 100, 1, 100_000)
 
 	if v, ok := lookup("LOG_INTERVAL"); ok && v != "" {

@@ -198,6 +198,7 @@ func start(t *testing.T, n *network, fetch fetchFunc) *harness {
 		Allow:               loopback,
 		Bootstrap:           []string{n.addrs[0].String()},
 		MetadataConcurrency: 4,
+		ScrapeConcurrency:   4,
 		MaxFiles:            1,
 		CheckInterval:       20 * time.Millisecond,
 		RetryInterval:       50 * time.Millisecond,

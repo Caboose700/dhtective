@@ -170,6 +170,7 @@ cmd_run() {
         --env DHT_PORT \
         --env DHT_QPS \
         --env METADATA_CONCURRENCY \
+        --env SCRAPE_CONCURRENCY \
         --env MAX_FILES_PER_TORRENT \
         --env WEB_PORT \
         --env ALLOWED_HOSTS \

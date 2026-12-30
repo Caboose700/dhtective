@@ -86,6 +86,7 @@ func run() (err error) {
 
 	log.Info("dhtective started", "interface", cfg.RequireInterface, "udp", client.LocalAddr(), "web", listener.Addr(),
 		"queries_per_second", cfg.DHTQueriesPerSecond, "metadata_concurrency", cfg.MetadataConcurrency,
+		"scrape_concurrency", cfg.ScrapeConcurrency,
 		"torrents", index.Len(), "blocklist_entries", blocked.Len())
 
 	crawler.New(crawler.Config{
@@ -97,6 +98,7 @@ func run() (err error) {
 		Allow:               netguard.PublicPeer,
 		Bootstrap:           crawler.DefaultBootstrap,
 		MetadataConcurrency: cfg.MetadataConcurrency,
+		ScrapeConcurrency:   cfg.ScrapeConcurrency,
 		MaxFiles:            cfg.MaxFilesPerTorrent,
 		CheckInterval:       2 * time.Second,
 		RetryInterval:       15 * time.Second,

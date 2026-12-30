@@ -39,7 +39,6 @@ const (
 	hashQueue          = lowWater + samplers*maxSamplesPerReply
 	peerQueue          = 32
 
-	scrapers      = 128 // they mostly wait for replies
 	scrapeBatch   = 2000
 	scrapeStart   = 4 // known nodes a scrape starts from
 	enoughScrapes = 4 // estimates to take the median of
@@ -90,6 +89,7 @@ type Config struct {
 	Allow               func(netip.AddrPort) bool // which addresses may be contacted
 	Bootstrap           []string
 	MetadataConcurrency int
+	ScrapeConcurrency   int
 	MaxFiles            int           // stored per torrent
 	CheckInterval       time.Duration // how often connectivity is checked
 	RetryInterval       time.Duration // how long to wait between bootstrap attempts
@@ -490,7 +490,7 @@ func (c *Crawler) scrapeDue(_, period context.Context) {
 	}
 	close(batch)
 	var wg sync.WaitGroup
-	for range min(scrapers, len(due)) {
+	for range min(c.cfg.ScrapeConcurrency, len(due)) {
 		wg.Go(func() {
 			for hash := range batch {
 				if period.Err() != nil {
