@@ -222,11 +222,28 @@ func (s *server) torrent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, http.StatusOK, view{
 		Title: t.Name, Sort: store.ByRelevance, Torrent: t, Files: files,
-		// html/template refuses the magnet scheme unless told that the link is
-		// safe. It is: the hash is hex and the name is escaped.
-		Magnet: template.URL("magnet:?xt=urn:btih:" + hex.EncodeToString(t.Hash[:]) +
-			"&dn=" + url.QueryEscape(t.Name)),
+		Magnet: magnet(t),
 	})
+}
+
+// magnet returns a link with every infohash the torrent has, so that both v1
+// and v2 clients can use it if possible (BEP 52).
+func magnet(t *store.Torrent) template.URL {
+	v1 := t.V1
+	if t.V1 == nil && t.V2 == nil {
+		v1 = t.Hash[:] // stored by an older version; most likely a v1 torrent
+	}
+	var topics []string
+	if v1 != nil {
+		topics = append(topics, "xt=urn:btih:"+hex.EncodeToString(v1))
+	}
+	if t.V2 != nil {
+		// A multihash: 0x12 means SHA-256, and 0x20 is its length.
+		topics = append(topics, "xt=urn:btmh:1220"+hex.EncodeToString(t.V2))
+	}
+	// html/template refuses the magnet scheme unless told that the link is
+	// safe. It is: the hashes are hex and the name is escaped.
+	return template.URL("magnet:?" + strings.Join(topics, "&") + "&dn=" + url.QueryEscape(t.Name))
 }
 
 func (s *server) stylesheet(w http.ResponseWriter, _ *http.Request) {

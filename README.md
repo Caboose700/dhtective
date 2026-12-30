@@ -123,8 +123,9 @@ It uses these BitTorrent specifications:
 [9](https://www.bittorrent.org/beps/bep_0009.html) and
 [10](https://www.bittorrent.org/beps/bep_0010.html) (metadata from peers),
 [33](https://www.bittorrent.org/beps/bep_0033.html) (seeder estimates),
-[43](https://www.bittorrent.org/beps/bep_0043.html) (read-only nodes) and
-[51](https://www.bittorrent.org/beps/bep_0051.html) (infohash sampling).
+[43](https://www.bittorrent.org/beps/bep_0043.html) (read-only nodes),
+[51](https://www.bittorrent.org/beps/bep_0051.html) (infohash sampling) and
+[52](https://www.bittorrent.org/beps/bep_0052.html) (v2 torrents).
 
 ## License
 

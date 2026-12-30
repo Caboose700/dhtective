@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -112,6 +113,25 @@ func TestHostileNamesAreEscaped(t *testing.T) {
 	want := `href="magnet:?xt=urn:btih:` + hash + `&amp;dn=%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E%26x%3Djavascript%3A"`
 	if !strings.Contains(body, want) {
 		t.Errorf("magnet link missing or wrong:\n%s", body)
+	}
+}
+
+func TestMagnet(t *testing.T) {
+	v1, v2 := bytes.Repeat([]byte{0x11}, 20), bytes.Repeat([]byte{0x22}, 32)
+	btih, btmh := "xt=urn:btih:"+strings.Repeat("11", 20), "xt=urn:btmh:1220"+strings.Repeat("22", 32)
+	for name, c := range map[string]struct {
+		v1, v2 []byte
+		want   string
+	}{
+		"v1":      {v1, nil, btih},
+		"v2":      {nil, v2, btmh},
+		"hybrid":  {v1, v2, btih + "&" + btmh},
+		"unknown": {nil, nil, "xt=urn:btih:ab" + strings.Repeat("00", 19)},
+	} {
+		got := magnet(&store.Torrent{Hash: [20]byte{0xab}, Name: "a b", V1: c.v1, V2: c.v2})
+		if want := "magnet:?" + c.want + "&dn=a+b"; string(got) != want {
+			t.Errorf("%s: %s, want %s", name, got, want)
+		}
 	}
 }
 

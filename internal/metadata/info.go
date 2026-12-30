@@ -29,6 +29,10 @@ type Info struct {
 	Size      int64
 	Files     []File
 	FileCount int // stays the same when KeepLargest shortens Files
+
+	// The full infohashes. Hybrid torrents have both, others only one.
+	V1 []byte // SHA-1; nil if v1 clients can't use the torrent
+	V2 []byte // SHA-256; nil if it is not a v2 torrent
 }
 
 // File is one file in a torrent. Path is for display only.
@@ -101,6 +105,15 @@ func ParseInfo(b []byte) (*Info, error) {
 	}
 	if info.FileCount == 0 {
 		return nil, errors.New("torrent has no files")
+	}
+	// Each version has its own way to list files, and hybrids use both.
+	if len(raw.Files) > 0 || raw.Length != nil {
+		v1 := sha1.Sum(b)
+		info.V1 = v1[:]
+	}
+	if len(raw.FileTree.Dir) > 0 {
+		v2 := sha256.Sum256(b)
+		info.V2 = v2[:]
 	}
 	return info, nil
 }

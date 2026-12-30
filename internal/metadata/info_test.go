@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
 	"fmt"
@@ -46,6 +47,39 @@ func TestParseV2(t *testing.T) {
 	if info.Name != "n" || info.Size != 3 || info.FileCount != 2 ||
 		info.Files[0] != (File{"b", 2}) || info.Files[1] != (File{"d/a", 1}) {
 		t.Errorf("got %+v", info)
+	}
+}
+
+func TestInfohashes(t *testing.T) {
+	const tree = "9:file treed1:xd0:d6:lengthi1eeee"
+	for name, c := range map[string]struct {
+		in     string
+		v1, v2 bool
+	}{
+		"v1 single file":     {"d6:lengthi1e4:name1:xe", true, false},
+		"v1 multiple files":  {"d5:filesld6:lengthi1e4:pathl1:xeee4:name1:ne", true, false},
+		"v2":                 {"d" + tree + "12:meta versioni2e4:name1:xe", false, true},
+		"hybrid single file": {"d" + tree + "6:lengthi1e12:meta versioni2e4:name1:xe", true, true},
+		"hybrid multiple files": {"d" + tree + "5:filesld6:lengthi1e4:pathl1:xeee" +
+			"12:meta versioni2e4:name1:ne", true, true},
+	} {
+		info, err := ParseInfo([]byte(c.in))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		var v1, v2 []byte
+		if c.v1 {
+			sum := sha1.Sum([]byte(c.in))
+			v1 = sum[:]
+		}
+		if c.v2 {
+			sum := sha256.Sum256([]byte(c.in))
+			v2 = sum[:]
+		}
+		if !bytes.Equal(info.V1, v1) || !bytes.Equal(info.V2, v2) || info.FileCount != 1 {
+			t.Errorf("%s: got %+v", name, info)
+		}
 	}
 }
 

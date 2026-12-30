@@ -93,6 +93,12 @@ INSERT INTO torrents_fts (rowid, name, files)
 ALTER TABLE torrents ADD COLUMN scraped_at INTEGER NOT NULL DEFAULT 0;
 UPDATE torrents SET scraped_at = seeders_at WHERE seeders_at IS NOT NULL;
 CREATE INDEX torrents_scraped ON torrents (scraped_at, id DESC);
+`, `
+-- The full infohashes, for magnet links: hash may be a shortened v2 one. Hybrid
+-- torrents have both. Torrents stored before this have neither until their
+-- metadata is fetched again.
+ALTER TABLE torrents ADD COLUMN v1 BLOB CHECK (length(v1) = 20);
+ALTER TABLE torrents ADD COLUMN v2 BLOB CHECK (length(v2) = 32);
 `}
 
 // Store is the database. It is safe for concurrent use.
@@ -195,13 +201,17 @@ func (s *Store) Len() int64 {
 	return s.total
 }
 
-// Has reports whether a torrent is stored.
+// Has reports whether a torrent is stored completely. It is false for those
+// stored by older versions without their full infohashes, so that they are
+// fetched again.
 func (s *Store) Has(hash [20]byte) (known bool, err error) {
-	err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM torrents WHERE hash = ?)`, hash[:]).Scan(&known)
+	err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM torrents
+		WHERE hash = ? AND (v1 IS NOT NULL OR v2 IS NOT NULL))`, hash[:]).Scan(&known)
 	return known, err
 }
 
-// Save stores a torrent. If it is already there, only last seen changes.
+// Save stores a torrent. If it is already there, only last seen and the full
+// infohashes change.
 func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
 	now := s.now().Unix()
 	added := false
@@ -210,12 +220,13 @@ func (s *Store) Save(hash [20]byte, info *metadata.Info) error {
 		// LastInsertId.
 		var id int64
 		err := tx.QueryRow(`
-			INSERT INTO torrents (hash, name, size, file_count, first_seen, last_seen)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO torrents (hash, name, size, file_count, first_seen, last_seen, v1, v2)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (hash) DO NOTHING RETURNING id`,
-			hash[:], info.Name, info.Size, info.FileCount, now, now).Scan(&id)
+			hash[:], info.Name, info.Size, info.FileCount, now, now, info.V1, info.V2).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
-			_, err = tx.Exec(`UPDATE torrents SET last_seen = max(last_seen, ?) WHERE hash = ?`, now, hash[:])
+			_, err = tx.Exec(`UPDATE torrents SET last_seen = max(last_seen, ?), v1 = ?, v2 = ? WHERE hash = ?`,
+				now, info.V1, info.V2, hash[:])
 			return err
 		}
 		if err != nil {

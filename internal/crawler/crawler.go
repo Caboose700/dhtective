@@ -69,7 +69,7 @@ var DefaultBootstrap = []string{
 
 // Index is where torrents are stored.
 type Index interface {
-	Has(wire.Hash) (bool, error)
+	Has(wire.Hash) (bool, error) // false if it should be fetched, even again
 	Save(wire.Hash, *metadata.Info) error
 	// ScrapeDue returns torrents not scraped for maxAge, most urgent first.
 	ScrapeDue(maxAge time.Duration, limit int) ([]wire.Hash, error)

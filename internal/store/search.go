@@ -36,6 +36,10 @@ type Torrent struct {
 	FirstSeen time.Time
 	LastSeen  time.Time
 	Seeders   int // -1 if unknown
+
+	// The full infohashes, as in metadata.Info. Both are nil if the torrent was
+	// stored by an older version and not fetched again since.
+	V1, V2 []byte
 }
 
 // Sort is an order of search results.
@@ -67,14 +71,14 @@ type QueryError string
 
 func (e QueryError) Error() string { return string(e) }
 
-const columns = `t.hash, t.name, t.size, t.file_count, t.first_seen, t.last_seen, t.seeders`
+const columns = `t.hash, t.name, t.size, t.file_count, t.first_seen, t.last_seen, t.seeders, t.v1, t.v2`
 
 func scan(row interface{ Scan(...any) error }, extra ...any) (Torrent, error) {
 	var t Torrent
 	var hash []byte
 	var first, last int64
 	var seeders sql.NullInt64
-	err := row.Scan(append([]any{&hash, &t.Name, &t.Size, &t.FileCount, &first, &last, &seeders}, extra...)...)
+	err := row.Scan(append([]any{&hash, &t.Name, &t.Size, &t.FileCount, &first, &last, &seeders, &t.V1, &t.V2}, extra...)...)
 	if err != nil {
 		return t, err
 	}

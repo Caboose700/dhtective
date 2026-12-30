@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"path/filepath"
 	"slices"
@@ -28,7 +30,7 @@ func clock(s *Store) *time.Time {
 }
 
 func info(name string) *metadata.Info {
-	return &metadata.Info{Name: name, Size: 3, FileCount: 5,
+	return &metadata.Info{Name: name, Size: 3, FileCount: 5, V1: make([]byte, 20),
 		Files: []metadata.File{{Path: "a/b.txt", Size: 1}, {Path: "c", Size: 2}}}
 }
 
@@ -222,6 +224,27 @@ func TestUpgrade(t *testing.T) {
 		if got := search(t, s, q); got != want {
 			t.Errorf("search %q found %d, want %d", q, got, want)
 		}
+	}
+
+	// Its full infohashes are unknown, so it must be fetched again, once.
+	var hash [20]byte
+	if known, err := s.Has(hash); known || err != nil {
+		t.Errorf("before fetching again: known=%v err=%v", known, err)
+	}
+	again := info("Ubuntu电影")
+	again.V1, again.V2 = nil, bytes.Repeat([]byte{2}, 32)
+	if err := s.Save(hash, again); err != nil {
+		t.Fatal(err)
+	}
+	if known, err := s.Has(hash); !known || err != nil {
+		t.Errorf("after fetching again: known=%v err=%v", known, err)
+	}
+	tor, files, err := s.Get(context.Background(), hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tor.V1 != nil || !bytes.Equal(tor.V2, again.V2) || tor.FirstSeen.Unix() != 100 || len(files) != 2 || s.Len() != 2 {
+		t.Errorf("after fetching again: %+v, %d files, %d torrents", tor, len(files), s.Len())
 	}
 }
 
